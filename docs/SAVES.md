@@ -11,6 +11,7 @@ flowchart LR
     deck[deck.ts spell decks] --> S
     match[match.ts last setup] --> S
     arcade[arcade.ts bests] --> S
+    exp[expedition.ts run in progress] --> S
     scenes[training, tutorial] --> S
     touch[touch.ts pad size, left-handed, vibration] --> S
     replays[replays] -->|getReplays / setReplays| S
@@ -25,7 +26,7 @@ flowchart LR
 
 | File | Holds | Written |
 | --- | --- | --- |
-| `save.json` | key bindings (P1, P2, pads), audio + mute, your spell decks (up to 10 per class, each with an id and a name), last match setup, training settings, tutorial done, arcade bests, ranked rating + pending match, lab script, touch controls | on every change |
+| `save.json` | key bindings (P1, P2, pads), audio + mute, your spell decks (up to 10 per class, each with an id and a name), last match setup, training settings, tutorial done, arcade bests, an Expedition run in progress, ranked rating + pending match, lab script, touch controls | on every change |
 | `replays.json` | saved replays, newest first | when replays change |
 
 Each file is `{ "game": "spell-vs-steel", "v": <SAVE_VERSION>, "data": ... }`.

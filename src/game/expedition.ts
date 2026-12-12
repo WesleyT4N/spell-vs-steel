@@ -1,13 +1,15 @@
 // Expedition: the roguelike run. Three acts (the Forest, the Crypt, the Volcano), each a seeded branching map of
 // fights, elites, rest stops and a shop with a boss on top; a spell deck drafted as you go, gold and relics.
-// A run lives in memory only (no saving mid-run yet).
+// The run is saved between steps (see saveRun), so a player can leave and pick it up later.
 import { CARDS, MAX_COPIES, type CardDef } from './cards';
 import { starterDeck, deckSize, countRarity, toList, DECK_SIZE, MAX_LEGENDARIES, type DeckCounts } from './deck';
 import { seeded, randomSeed } from './rng';
 import { TUNING } from './tuning';
 import type { ClassId } from '../art/sprites';
 import { Battle } from './battle';
-import { setupPack } from './mobs';
+import { setupPack, MOBS } from './mobs';
+import { getSave, setSave } from '../engine/save';
+import { PLAYABLE } from './classes';
 
 export type NodeKind = 'fight' | 'elite' | 'rest' | 'shop' | 'boss';
 
@@ -62,7 +64,7 @@ export interface ExpeditionRun {
   removeCost: number;
   stats: RunStats;
   /** Rolls for rewards and shops, apart from the map's so a map plays the same whatever you buy. */
-  roll: () => number;
+  roll: ReturnType<typeof seeded>;
   /** How the run ended. */
   over: '' | 'dead' | 'won';
 }
@@ -281,4 +283,105 @@ export function makeFight(run: ExpeditionRun, pack: string[], seed = randomSeed(
   if (has(run, 'ironbark')) b.addShield(me, 'barrier', 400, 30);
   if (has(run, 'drum')) me.res = Math.min(Math.max(me.resMax, 5), me.res + 2);
   return b;
+}
+
+// ---------- saving the run ----------
+
+/**
+ * Where a saved run picks up. `map`: choosing the next node. `node`: inside the node you stand on (a fight starts
+ * over from the HP you came in with, a rest stop opens again). `shop`: the shop, with what it had and what was sold.
+ * `reward`: the spoils after a win (gold and any relic already added), still to pick a spell.
+ */
+export type RunSpot =
+  | { at: 'map' }
+  | { at: 'node' }
+  | { at: 'shop'; items: ShopItem[] }
+  | { at: 'reward'; gold: number; relic: string | null; offer: string[] };
+
+/** Bump when the saved run changes shape. Older saved runs are dropped (they are short-lived), newer ones too. */
+export const RUN_SAVE_VERSION = 1;
+
+/** A run as plain data: the reward/shop roller becomes its state. */
+type RunData = Omit<ExpeditionRun, 'roll'> & { rollState: number };
+interface SavedRun { v: number; savedAt: number; run: RunData; spot: RunSpot }
+
+/** Save the run at `spot`. Finished runs are never saved (they clear the save instead). */
+export function saveRun(run: ExpeditionRun, spot: RunSpot): void {
+  if (run.over) { clearRun(); return; }
+  const { roll, ...rest } = run;
+  const saved: SavedRun = { v: RUN_SAVE_VERSION, savedAt: Date.now(), run: { ...structuredClone(rest), rollState: roll.state() }, spot: structuredClone(spot) };
+  setSave('expedition', saved as unknown as Record<string, unknown>);
+}
+
+/** Forget the saved run (it ended, or was abandoned). */
+export function clearRun(): void {
+  if (getSave('expedition') !== null) setSave('expedition', null);
+}
+
+export const hasSavedRun = (): boolean => getSave('expedition') !== null;
+
+type O = Record<string, unknown>;
+const isO = (v: unknown): v is O => typeof v === 'object' && v !== null && !Array.isArray(v);
+const int = (v: unknown, lo = 0, hi = Number.MAX_SAFE_INTEGER): v is number => Number.isInteger(v) && (v as number) >= lo && (v as number) <= hi;
+const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const strs = (v: unknown): v is string[] => Array.isArray(v) && v.every(x => typeof x === 'string');
+
+function readNode(v: unknown, i: number, size: number): MapNode | null {
+  if (!isO(v) || v.id !== i || !int(v.floor, 0, BOSS_FLOOR) || !int(v.lane, 0, 2)) return null;
+  if (!['fight', 'elite', 'rest', 'shop', 'boss'].includes(v.kind as string)) return null;
+  if (!Array.isArray(v.next) || !v.next.every(n => int(n, 0, size - 1)) || !strs(v.pack) || !v.pack.every(id => MOBS[id])) return null;
+  return { id: i, floor: v.floor, lane: v.lane, kind: v.kind as NodeKind, next: v.next as number[], pack: v.pack };
+}
+
+function readSpot(v: unknown): RunSpot | null {
+  if (!isO(v)) return null;
+  if (v.at === 'map' || v.at === 'node') return { at: v.at };
+  if (v.at === 'shop' && Array.isArray(v.items)) {
+    const items: ShopItem[] = [];
+    for (const it of v.items) {
+      if (!isO(it) || !['spell', 'relic', 'remove'].includes(it.kind as string) || typeof it.id !== 'string' || !int(it.price) || typeof it.sold !== 'boolean') return null;
+      if (it.kind === 'spell' && !CARDS[it.id]) continue;
+      if (it.kind === 'relic' && !RELICS.some(r => r.id === it.id)) continue;
+      items.push({ kind: it.kind as ShopItem['kind'], id: it.id, price: it.price, sold: it.sold });
+    }
+    return { at: 'shop', items };
+  }
+  if (v.at === 'reward' && int(v.gold) && (v.relic === null || typeof v.relic === 'string') && strs(v.offer)) {
+    return { at: 'reward', gold: v.gold, relic: v.relic as string | null, offer: v.offer.filter(id => CARDS[id]) };
+  }
+  return null;
+}
+
+/**
+ * The saved run, checked field by field (an old build's save, a hand edit, a mod that is now off). Anything that
+ * doesn't hold together drops the save rather than starting a broken run. Spells and relics that no longer exist
+ * are left out.
+ */
+export function loadRun(): { run: ExpeditionRun; spot: RunSpot; savedAt: number } | null {
+  const raw = getSave('expedition') as unknown;
+  if (raw === null) return null;
+  const s: O = isO(raw) ? raw : {};
+  const r = s.v === RUN_SAVE_VERSION && isO(s.run) ? s.run : null;
+  const bad = (): null => { console.warn('[expedition] the saved run could not be read; dropping it'); clearRun(); return null; };
+  if (!r || !PLAYABLE.includes(r.cls as ClassId) || typeof r.skin !== 'string' || !int(r.seed, 0, 0xffffffff) || !int(r.act, 0, ACTS.length - 1)) return bad();
+  if (!Array.isArray(r.map) || !r.map.length) return bad();
+  const map: MapNode[] = [];
+  for (let i = 0; i < r.map.length; i++) { const n = readNode(r.map[i], i, r.map.length); if (!n) return bad(); map.push(n); }
+  if (!int(r.at, -1, map.length - 1) || !Array.isArray(r.path) || !r.path.every(n => int(n, 0, map.length - 1))) return bad();
+  if (!num(r.hp) || !int(r.maxHp, 1) || r.hp <= 0 || !int(r.gold) || !int(r.removeCost) || !strs(r.relics) || !int(r.rollState, 0, 0xffffffff)) return bad();
+  if (!isO(r.deck) || !isO(r.stats)) return bad();
+  const deck: DeckCounts = {};
+  for (const [id, n] of Object.entries(r.deck)) if (CARDS[id] && int(n, 1, 9)) deck[id] = n;
+  const st = r.stats, stats: RunStats = { fights: 0, elites: 0, kills: 0, dealt: 0, taken: 0, secs: 0, floors: 0 };
+  for (const key of Object.keys(stats) as Array<keyof RunStats>) if (num(st[key]) && st[key] >= 0) stats[key] = st[key];
+  const spot = readSpot(s.spot);
+  if (!spot || (spot.at !== 'map' && r.at < 0)) return bad();
+  const roll = seeded(0);
+  roll.setState(r.rollState);
+  const run: ExpeditionRun = {
+    cls: r.cls as ClassId, skin: r.skin, seed: r.seed, act: r.act, map, at: r.at, path: r.path as number[],
+    hp: Math.min(r.hp, r.maxHp), maxHp: r.maxHp, gold: r.gold, deck, relics: r.relics.filter(id => RELICS.some(x => x.id === id)),
+    removeCost: r.removeCost, stats, roll, over: '',
+  };
+  return { run, spot, savedAt: num(s.savedAt) ? s.savedAt : 0 };
 }
