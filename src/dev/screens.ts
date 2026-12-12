@@ -23,8 +23,8 @@ import { EncyclopediaScene } from '../scenes/encyclopedia';
 import { LabScene } from '../scenes/lab';
 import { ArtLabScene } from '../scenes/artLab';
 import { ArcadeLadderScene, ArcadeClearScene } from '../scenes/arcade';
-import { ExpeditionMapScene, ExpeditionBattleScene, RewardScene, RestScene, ShopScene, DeckScene, RunOverScene } from '../scenes/expedition';
-import { newRun, addRelic, addSpell, makeFight, nextAct, type ExpeditionRun } from '../game/expedition';
+import { ExpeditionMapScene, ExpeditionBattleScene, RewardScene, RestScene, ShopScene, DeckScene, RunOverScene, ExpeditionContinueScene } from '../scenes/expedition';
+import { newRun, addRelic, addSpell, makeFight, nextAct, saveRun, type ExpeditionRun } from '../game/expedition';
 import { MOBS } from '../game/mobs';
 import { buildLadder, type ArcadeRun } from '../game/arcade';
 import { loadMatch, saveMatch, type MatchConfig } from '../game/match';
@@ -430,6 +430,10 @@ export const screens: Record<string, () => void> = {
   'exp-map': () => setScene(new ExpeditionMapScene(expRun())),
   'exp-map-mid': () => setScene(new ExpeditionMapScene(expRun(3))),
   'exp-map-quit': () => { const s = new ExpeditionMapScene(expRun(3)); s.quitting = true; setScene(s); },
+  'exp-map-abandon': () => { const s = new ExpeditionMapScene(expRun(3)); s.quitting = true; s.abandoning = true; setScene(s); },
+  // EXPEDITION MODE with a run saved: CONTINUE / NEW RUN, and the NEW RUN check; a saved fight picked back up
+  'exp-continue': () => { saveRun(expRun(3, 1), { at: 'map' }); setScene(new ExpeditionContinueScene()); },
+  'exp-continue-new': () => { saveRun(expRun(3), { at: 'node' }); const s = new ExpeditionContinueScene(); s.confirming = true; setScene(s); },
   'exp-draw': () => { const r = expRun(3); setScene(new ExpeditionBattleScene(r, r.map[r.at], makeFight(r, ['stumpkin', 'webspinner', 'wisp'], 99))); run(0.5); },
   'exp-fight': () => expFight(['stumpkin', 'webspinner', 'wisp']),
   'exp-fight-elite': () => expFight(['thornmother'], 4),

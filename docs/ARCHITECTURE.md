@@ -413,6 +413,7 @@ Scenes never import `TitleScene`; `main.ts` registers it with `setHome`. Screens
 ```mermaid
 flowchart LR
   title[Title menu]
+  title -- "EXPEDITION<br/>(run saved)" --> ec["CONTINUE / NEW RUN"] --> em
   title -- EXPEDITION --> cs5[Fighter select] --> em["Act map<br/>(the run's own deck)"] --> eb[Expedition fight]
   title -- ARCADE --> cs0[Fighter select] --> dk0[Spell deck select] --> ar["Arcade ladder<br/>4 rivals at 60-90% power<br/>+ Shadow Self boss"] --> bs
   title -- VERSUS --> cs1[Fighter select] --> dk1[Spell deck select] --> ss1[Stage select] --> bs[BattleScene]
@@ -445,7 +446,7 @@ flowchart TB
 
 ## Expedition mode
 
-The roguelike single-player mode (#107-#109), top of the title menu: three acts (the Forest, the Crypt, the Volcano), each a seeded branching map with a boss on top, a spell deck drafted as you go, gold and relics. A run lives in memory only.
+The roguelike single-player mode (#107-#109), top of the title menu: three acts (the Forest, the Crypt, the Volcano), each a seeded branching map with a boss on top, a spell deck drafted as you go, gold and relics. The run is saved at every step (#150), so a player can leave and pick it up from EXPEDITION MODE later.
 
 ```mermaid
 flowchart LR
@@ -477,6 +478,22 @@ flowchart LR
 | `art/cardIcons.ts` | Spell icons: 40px PixelLab art from `assets/cards` and small versions from `assets/cards/small` for thumbnails |
 | `content/stages/crypt.ts` | The Crypt stage (`registerExtraStage`) |
 | `scripts/expedition-check.ts` | Balance check for packs and bosses |
+
+### Saving a run
+
+The run is kept in the save's `expedition` section through `saveRun(run, spot)` / `loadRun()` / `clearRun()` in `game/expedition.ts` (never `localStorage`). The reward/shop roller is saved as its state (`roll.state()`), and the map is saved as it is rather than rebuilt, so a later change to `makeMap` can't move a saved run's nodes. `loadRun` checks every field and drops a saved run that doesn't hold together or has another `RUN_SAVE_VERSION`; spells and relics that no longer exist are left out.
+
+```mermaid
+flowchart LR
+  map["Map: enter()"] -- "spot map" --> sv[(save.json<br/>expedition)]
+  go["Step onto a node"] -- "spot node<br/>(fight starts over, rest reopens)" --> sv
+  shop["Shop: stock rolled, each buy"] -- "spot shop + items" --> sv
+  rew["Reward: spoils given"] -- "spot reward + offer" --> sv
+  over["Run over / ABANDON"] -- clearRun --> sv
+  sv -- loadRun --> cont["ExpeditionContinueScene<br/>CONTINUE / NEW RUN"] -- sceneFor --> back[the screen it was left on]
+```
+
+The map's QUIT opens SAVE AND QUIT / KEEP GOING / ABANDON RUN (abandoning asks twice); a fight's pause menu has SAVE AND QUIT, which picks up at the start of that fight. Tests: `tests/expeditionSave.ts`.
 
 - `makeFight` builds a normal `Battle` with the run's class, deck and HP; `setupPack` takes the right-hand fighter off the field and places up to three monsters (`b.mobs`, `b.f[1]` = the first). With mobs, `foes()`, `everyone()` and `retarget()` widen targeting and `packKo()` ends the fight when the pack is down.
 - A monster is a `Fighter` with a plain-data `mob: MobState`; its brain (`MOB_BRAINS.get(kind).tick`, Battle Network virus style, every hit telegraphed) lives outside the state, and delayed hits are effect records (`mob.hit` etc.), so rollcheck rules still hold.

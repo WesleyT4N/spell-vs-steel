@@ -14,7 +14,8 @@ import { CARDS } from '../game/cards';
 import { CLASS_INFO } from '../game/classes';
 import {
   choices, makeFight, spellChoices, goldFor, rollRelic, addRelic, addSpell, removeSpell, heal, stock, relicOf, has, newRun,
-  REST_HEAL, BOSS_FLOOR, RUN_FLOORS, actOf, nextAct, type ExpeditionRun, type MapNode, type NodeKind, type ShopItem,
+  REST_HEAL, BOSS_FLOOR, RUN_FLOORS, actOf, nextAct, saveRun, clearRun, loadRun, ACTS,
+  type ExpeditionRun, type MapNode, type NodeKind, type ShopItem, type RunSpot,
 } from '../game/expedition';
 import { UW, P, screenRect, mix, type Ctx } from '../engine/gfx';
 import { drawText, drawTextCentered, drawTextOutlined, textWidth, wrap } from '../engine/font';
@@ -100,15 +101,18 @@ function drawNodeIcon(ui: Ctx, n: MapNode, cx: number, cy: number, look: NodeLoo
 export class ExpeditionMapScene implements Scene {
   sel = 0;
   t = 0;
+  /** The leave menu is open (SAVE AND QUIT / KEEP GOING / ABANDON RUN), and its second step, the abandon check. */
   quitting = false;
-  quitSel = 1;
+  abandoning = false;
+  quitSel = 0;
   /** Node centers from the last draw, for taps. */
   private spots = new Map<number, [number, number]>();
   /** Seconds left on the new act's title card (after an act boss). */
   introT = 0;
   constructor(public run: ExpeditionRun, newAct = false) { if (newAct) this.introT = 3; }
 
-  enter(): void { playMusic('menu'); }
+  // every time you arrive on the map the run is saved, so leaving here (or closing the game) loses nothing
+  enter(): void { playMusic('menu'); saveRun(this.run, { at: 'map' }); }
   resume(): void { playMusic('menu'); }
   pad(): PadMode { return 'none'; }
 
@@ -121,6 +125,8 @@ export class ExpeditionMapScene implements Scene {
     run.at = n.id;
     run.path.push(n.id);
     run.stats.floors = run.act * (BOSS_FLOOR + 1) + n.floor + 1;
+    // the shop saves itself once it has its stock
+    if (n.kind !== 'shop') saveRun(run, { at: 'node' });
     if (n.kind === 'rest') { replaceScene(new RestScene(run)); return; }
     if (n.kind === 'shop') { replaceScene(new ShopScene(run)); return; }
     stopMusic();
@@ -144,23 +150,36 @@ export class ExpeditionMapScene implements Scene {
     const act = pointerPick('node', this.sel, i => { this.sel = i; });
     if (act >= 0) { this.go(opts[act]); return; }
     if (mouse.click && isHot('deck')) { sfx('select'); pushScene(new DeckScene(this.run, 'view')); return; }
-    if (mouse.click && isHot('quit')) { this.quitting = true; this.quitSel = 1; sfx('back'); return; }
+    if (mouse.click && isHot('quit')) { this.openQuit(); return; }
     const n = opts.length;
     if (navPressed('left', dt) && this.sel > 0) { this.sel--; sfx('move'); }
     if (navPressed('right', dt) && this.sel < n - 1) { this.sel++; sfx('move'); }
     if (wasPressed('cast')) { sfx('select'); pushScene(new DeckScene(this.run, 'view')); return; }
-    if (wasPressed('back') || wasPressed('pause') || mouse.rclick) { this.quitting = true; this.quitSel = 1; sfx('back'); return; }
+    if (wasPressed('back') || wasPressed('pause') || mouse.rclick) { this.openQuit(); return; }
     if (wasPressed('confirm') || wasPressed('attack')) this.go(opts[this.sel]);
   }
 
+  private openQuit(): void { this.quitting = true; this.abandoning = false; this.quitSel = 0; sfx('back'); }
+  private get quitItems(): string[] { return this.abandoning ? ['NO, KEEP IT', 'YES, ABANDON'] : ['SAVE AND QUIT', 'KEEP GOING', 'ABANDON RUN']; }
+
   private updateQuit(dt: number): void {
-    
+    const n = this.quitItems.length;
     const clicked = listMouse('menu', this.quitSel, i => { this.quitSel = i; sfx('move'); });
-    if (navPressed('up', dt) || navPressed('down', dt)) { this.quitSel = 1 - this.quitSel; sfx('move'); }
-    if (wasPressed('back') || mouse.rclick) { this.quitting = false; sfx('back'); return; }
-    if (wasPressed('confirm') || wasPressed('attack') || clicked >= 0) {
-      if ((clicked >= 0 ? clicked : this.quitSel) === 0) { stopMusic(); goHome(); } else { this.quitting = false; sfx('back'); }
+    if (navPressed('up', dt)) { this.quitSel = (this.quitSel + n - 1) % n; sfx('move'); }
+    if (navPressed('down', dt)) { this.quitSel = (this.quitSel + 1) % n; sfx('move'); }
+    if (wasPressed('back') || mouse.rclick) {
+      sfx('back');
+      if (this.abandoning) { this.abandoning = false; this.quitSel = 2; } else this.quitting = false;
+      return;
     }
+    if (!(wasPressed('confirm') || wasPressed('attack') || clicked >= 0)) return;
+    const pick = this.quitItems[clicked >= 0 ? clicked : this.quitSel];
+    if (pick === 'SAVE AND QUIT') { sfx('select'); saveRun(this.run, { at: 'map' }); stopMusic(); goHome(); return; }
+    // abandoning asks twice: a stray press shouldn't cost a half-hour run
+    if (pick === 'ABANDON RUN') { sfx('select'); this.abandoning = true; this.quitSel = 0; return; }
+    if (pick === 'YES, ABANDON') { sfx('select'); clearRun(); stopMusic(); goHome(); return; }
+    if (pick === 'NO, KEEP IT') { sfx('back'); this.abandoning = false; this.quitSel = 2; return; }
+    this.quitting = false; sfx('back');
   }
 
   draw(c: Ctx, tick: number, ui: Ctx): void {
@@ -182,7 +201,7 @@ export class ExpeditionMapScene implements Scene {
     // the deck and quit buttons
     const by = ly + lh - 44;
     this.smallButton(ui, 'deck', `${k('cast')}: DECK (${Object.values(run.deck).reduce((a, b) => a + b, 0)})`, lx + 6, by, lw - 12);
-    this.smallButton(ui, 'quit', 'ABANDON RUN', lx + 6, by + 20, lw - 12);
+    this.smallButton(ui, 'quit', 'QUIT', lx + 6, by + 20, lw - 12);
 
     // the map
     const top = 66, bottom = 286;
@@ -269,8 +288,15 @@ export class ExpeditionMapScene implements Scene {
 
   private drawQuit(ui: Ctx, tick: number): void {
     dim(ui, 0.6);
-    drawTextCentered(ui, 'ABANDON THIS RUN?', UW / 2, 110, '#fcfcfc', 3);
-    drawMenu(ui, ['YES, ABANDON', 'NO, KEEP GOING'], this.quitSel, UW / 2, 150, tick, { width: 180, gap: 22 });
+    if (this.abandoning) {
+      drawTextCentered(ui, 'ABANDON THIS RUN?', UW / 2, 96, '#fcfcfc', 3);
+      drawTextCentered(ui, 'IT ENDS FOR GOOD. THERE IS NO UNDO.', UW / 2, 124, '#fcb8a0', 1, true);
+    } else {
+      drawTextCentered(ui, 'LEAVE THE EXPEDITION?', UW / 2, 96, '#fcfcfc', 3);
+      drawTextCentered(ui, 'SAVE AND QUIT KEEPS YOUR RUN. PICK IT UP FROM EXPEDITION MODE.', UW / 2, 124, PAPER, 1, true);
+    }
+    drawMenu(ui, this.quitItems, this.quitSel, UW / 2, 146, tick, { width: 180, gap: 22 });
+    hint(ui, `CLICK OR ${k('up')}/${k('down')} + ${k('attack')}: CHOOSE   ${k('cast')}: BACK`);
   }
 }
 
@@ -289,7 +315,8 @@ export class ExpeditionBattleScene extends BattleScene {
     super(m, [0, 0], battle ?? makeFight(run, node.pack, undefined, 1), [], ['player', 'cpu']);
     this.cpu = IDLE;
     this.rivalName = node.kind === 'boss' ? 'BOSS' : 'PACK';
-    this.pauseItems = ['RESUME', 'OPTIONS', 'RETRY FIGHT', 'ABANDON RUN'];
+    // the run was saved on the way in: quitting here picks up at the start of this fight
+    this.pauseItems = ['RESUME', 'OPTIONS', 'RETRY FIGHT', 'SAVE AND QUIT'];
   }
 
   protected get keepsReplays(): boolean { return false; }
@@ -325,11 +352,17 @@ export class RewardScene implements Scene {
   gold: number;
   relic: string | null = null;
   offer: string[];
-  constructor(private run: ExpeditionRun, private node: MapNode) {
-    this.gold = goldFor(run, node.kind);
-    run.gold += this.gold;
-    if (node.kind === 'elite') { this.relic = rollRelic(run); if (this.relic) addRelic(run, this.relic); }
-    this.offer = spellChoices(run, node.kind);
+  /** `given`: spoils already handed out (a saved run picking up here), so nothing is added twice. */
+  constructor(private run: ExpeditionRun, private node: MapNode, given?: Extract<RunSpot, { at: 'reward' }>) {
+    if (given) {
+      this.gold = given.gold; this.relic = given.relic; this.offer = given.offer;
+    } else {
+      this.gold = goldFor(run, node.kind);
+      run.gold += this.gold;
+      if (node.kind === 'elite') { this.relic = rollRelic(run); if (this.relic) addRelic(run, this.relic); }
+      this.offer = spellChoices(run, node.kind);
+    }
+    saveRun(run, { at: 'reward', gold: this.gold, relic: this.relic, offer: this.offer });
   }
 
   enter(): void { playMusic('victory'); }
@@ -455,11 +488,13 @@ export class ShopScene implements Scene {
   sel = 0;
   items: ShopItem[];
   private removing: ShopItem | null = null;
-  constructor(private run: ExpeditionRun) { this.items = stock(run); }
+  /** `items`: the stock a saved run left the shop with. */
+  constructor(private run: ExpeditionRun, items?: ShopItem[]) { this.items = items ?? stock(run); this.save(); }
+  private save(): void { saveRun(this.run, { at: 'shop', items: this.items }); }
   enter(): void { playMusic('menu'); }
   resume(): void {
     // back from the deck after paying for a removal
-    if (this.removing && this.done) { this.removing.sold = true; this.run.gold -= this.removing.price; this.run.removeCost += 25; }
+    if (this.removing && this.done) { this.removing.sold = true; this.run.gold -= this.removing.price; this.run.removeCost += 25; this.save(); }
     this.removing = null; this.done = false;
   }
   private done = false;
@@ -480,6 +515,7 @@ export class ShopScene implements Scene {
     run.gold -= it.price;
     it.sold = true;
     if (it.kind === 'spell') addSpell(run, it.id); else addRelic(run, it.id);
+    this.save();
     sfx('confirm');
   }
 
@@ -606,7 +642,7 @@ export class DeckScene implements Scene {
 export class RunOverScene implements Scene {
   t = 0;
   sel = 0;
-  constructor(private run: ExpeditionRun) {}
+  constructor(private run: ExpeditionRun) { clearRun(); }
   enter(): void { stopMusic(); playMusic(this.run.over === 'won' ? 'victory' : 'menu'); }
   pad(): PadMode { return 'none'; }
   private readonly items = ['NEW RUN', 'TITLE'];
@@ -657,4 +693,93 @@ export class RunOverScene implements Scene {
 /** Title > EXPEDITION MODE, after the fighter is picked: a fresh run. */
 export function startExpedition(cls: ExpeditionRun['cls'], skin: string): void {
   pushScene(new ExpeditionMapScene(newRun(cls, skin)));
+}
+
+// ---------- picking a saved run back up ----------
+
+/** Open the scene a saved run left off on. */
+function sceneFor(run: ExpeditionRun, spot: RunSpot): Scene {
+  const node = run.at >= 0 ? run.map[run.at] : null;
+  if (spot.at === 'shop') return new ShopScene(run, spot.items);
+  if (spot.at === 'reward' && node) return new RewardScene(run, node, spot);
+  if (spot.at === 'node' && node) {
+    if (node.kind === 'rest') return new RestScene(run);
+    if (node.kind === 'shop') return new ShopScene(run);
+    stopMusic();
+    return new ExpeditionBattleScene(run, node);
+  }
+  return new ExpeditionMapScene(run);
+}
+
+const SPOT_TEXT: Record<RunSpot['at'], string> = { map: 'ON THE MAP', node: '', shop: 'IN THE SHOP', reward: 'CHOOSING A REWARD' };
+
+/**
+ * Title > EXPEDITION MODE with a run saved: CONTINUE it, or start a NEW RUN (which asks first, since the saved run
+ * goes once the new one starts).
+ */
+export class ExpeditionContinueScene implements Scene {
+  t = 0;
+  sel = 0;
+  /** The NEW RUN check is open. */
+  confirming = false;
+  private saved = loadRun();
+  // no pad(): phones get the BACK button
+  enter(): void { playMusic('menu'); if (!this.saved) this.fresh(); }
+  private get items(): string[] { return this.confirming ? ['NO, GO BACK', 'YES, NEW RUN'] : ['CONTINUE', 'NEW RUN']; }
+
+  private fresh(): void { void import('./select').then(m => replaceScene(new m.CharSelectScene(undefined, 0, 'expedition'))); }
+
+  update(dt: number): void {
+    if (!this.saved) return;
+    this.t += dt;
+    if (this.t < SETTLE) return;
+    const n = this.items.length;
+    const clicked = listMouse('menu', this.sel, i => { this.sel = i; sfx('move'); });
+    if (navPressed('up', dt)) { this.sel = (this.sel + n - 1) % n; sfx('move'); }
+    if (navPressed('down', dt)) { this.sel = (this.sel + 1) % n; sfx('move'); }
+    if (wasPressed('back') || mouse.rclick) {
+      sfx('back');
+      if (this.confirming) { this.confirming = false; this.sel = 1; } else popScene();
+      return;
+    }
+    if (!(wasPressed('confirm') || wasPressed('attack') || clicked >= 0)) return;
+    const pick = this.items[clicked >= 0 ? clicked : this.sel];
+    sfx('select');
+    if (pick === 'CONTINUE') { replaceScene(sceneFor(this.saved.run, this.saved.spot)); return; }
+    if (pick === 'NEW RUN') { this.confirming = true; this.sel = 0; return; }
+    if (pick === 'YES, NEW RUN') { this.fresh(); return; }
+    this.confirming = false; this.sel = 1;
+  }
+
+  draw(c: Ctx, tick: number, ui: Ctx): void {
+    if (!this.saved) return;
+    const { run, spot } = this.saved;
+    backdrop(c, tick, run);
+    banner(ui, 'EXPEDITION MODE', UW / 2, 3);
+    // the saved run: who, where, how it's going
+    const pw = 300, px = Math.round(UW / 2 - pw / 2), py = 40, ph = 150;
+    win(ui, px, py, pw, ph, { accent: GOLD });
+    drawTextCentered(ui, 'RUN IN PROGRESS', UW / 2, py + 10, RED_INK, 1, false);
+    drawFighterSprite(ui, getSprite(run.cls, run.skin, false), px + 52, py + 104 - (Math.floor(tick / 4) % 2) * 2, false, 'none', 2);
+    drawTextCentered(ui, CLASS_INFO[run.cls].name, px + 52, py + 112, INK, 1, false);
+    const node = run.at >= 0 ? run.map[run.at] : null;
+    const where = spot.at === 'node' && node ? (node.kind === 'rest' ? 'AT A REST STOP' : node.kind === 'shop' ? 'IN THE SHOP' : `ABOUT TO FIGHT ${node.kind === 'boss' ? 'THE BOSS' : node.kind === 'elite' ? 'AN ELITE' : 'A PACK'}`) : SPOT_TEXT[spot.at];
+    const lines: Array<[string, string]> = [
+      [`ACT ${run.act + 1} OF ${ACTS.length}`, BLUE_INK],
+      [actOf(run).name, INK],
+      // on the map you're about to climb to the next floor
+      [`FLOOR ${Math.min(BOSS_FLOOR, (node?.floor ?? -1) + (spot.at === 'map' ? 1 : 0)) + 1} OF ${BOSS_FLOOR + 1}`, INK],
+      [where, TRIM],
+      [`HP ${Math.ceil(run.hp)}/${run.maxHp}`, run.hp / run.maxHp < 0.3 ? RED_INK : INK],
+      [`GOLD ${run.gold}   DECK ${Object.values(run.deck).reduce((a, b) => a + b, 0)}`, INK],
+      [`RELICS ${run.relics.length}`, INK],
+    ];
+    lines.forEach(([l, ink], i) => drawText(ui, l, px + 110, py + 30 + i * 15, ink, 1));
+    if (this.confirming) {
+      drawTextCentered(ui, 'START OVER? THE SAVED RUN ENDS', UW / 2, py + ph + 10, '#fcfcfc', 1, true);
+      drawTextCentered(ui, 'WHEN THE NEW ONE STARTS.', UW / 2, py + ph + 20, '#fcfcfc', 1, true);
+    }
+    drawMenu(ui, this.items, this.sel, UW / 2, py + ph + (this.confirming ? 42 : 24), tick, { width: 180, gap: 22 });
+    hint(ui, `CLICK OR ${k('up')}/${k('down')} + ${k('attack')}: CHOOSE   ${k('cast')}: BACK`);
+  }
 }
