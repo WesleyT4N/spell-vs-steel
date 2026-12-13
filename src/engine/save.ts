@@ -44,6 +44,8 @@ export interface SaveData {
   mods: SavedMods | null;
   /** An Expedition run left part way, to pick up later (see saveRun/loadRun in game/expedition.ts). */
   expedition: Obj | null;
+  /** Expedition progress between runs: currency, camp purchases, Heat won per class (see game/expeditionMeta.ts). */
+  expeditionMeta: Obj | null;
 }
 
 /** The MODS screen's section: ids of mods switched off, and the imported mod files: a zip as base64 (`zip`), or an
@@ -70,7 +72,7 @@ interface Envelope { game: string; v: number; data: unknown }
 
 const defaults = (): SaveData => ({
   keys: {}, p2keys: {}, pads: null, audio: {}, muted: false, decks: {}, match: null, training: null,
-  tutorialDone: false, arcade: {}, rating: null, rankedPending: null, labScript: null, touch: null, profile: null, mods: null, expedition: null,
+  tutorialDone: false, arcade: {}, rating: null, rankedPending: null, labScript: null, touch: null, profile: null, mods: null, expedition: null, expeditionMeta: null,
 });
 
 /** MIGRATIONS[n] turns a version n-1 save into version n. Never edit a shipped entry; add the next one. */
@@ -141,6 +143,7 @@ function normalize(raw: Obj): SaveData {
     touch: objOr(r.touch, d.touch),
     profile: objOr(r.profile, d.profile),
     expedition: objOr(r.expedition, d.expedition),
+    expeditionMeta: objOr(r.expeditionMeta, d.expeditionMeta),
     mods: isObj(r.mods) ? {
       off: Array.isArray(r.mods.off) ? r.mods.off.filter((x): x is string => typeof x === 'string') : [],
       imported: Array.isArray(r.mods.imported) ? r.mods.imported.map(clean)

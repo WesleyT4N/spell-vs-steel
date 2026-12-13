@@ -11,6 +11,7 @@ import { setupPack, MOBS } from './mobs';
 import { getSave, setSave } from '../engine/save';
 import { PLAYABLE } from './classes';
 import { pickEvents, EVENTS } from './expeditionEvents';
+import { loadMeta, ownsRelic, boostValue, heatMobs, starterOf, MAX_HEAT, type Meta } from './expeditionMeta';
 
 export type NodeKind = 'fight' | 'elite' | 'rest' | 'shop' | 'event' | 'boss';
 
@@ -28,7 +29,8 @@ export interface MapNode {
   event?: string;
 }
 
-export interface Relic { id: string; name: string; text: string }
+/** `camp`: bought at the BASE CAMP before it can drop in runs. */
+export interface Relic { id: string; name: string; text: string; camp?: boolean }
 export const RELICS: Relic[] = [
   { id: 'heartwood', name: 'HEARTWOOD', text: '+10% MAX HP' },
   { id: 'whetstone', name: 'WHETSTONE', text: 'YOU DEAL +10% DAMAGE' },
@@ -38,7 +40,20 @@ export const RELICS: Relic[] = [
   { id: 'sapflask', name: 'SAP FLASK', text: 'HEAL 5% AFTER EVERY FIGHT' },
   { id: 'clover', name: 'LUCKY CLOVER', text: 'SPELL REWARDS SHOW 4 CHOICES' },
   { id: 'moonwell', name: 'MOONWELL', text: 'REST STOPS HEAL 50%' },
+  // bought at the camp, then found in runs
+  { id: 'badge', name: "MERCHANT'S BADGE", text: 'SHOP PRICES -20%', camp: true },
+  { id: 'idol', name: 'GOLDEN IDOL', text: '+25% GOLD FROM FIGHTS', camp: true },
+  { id: 'chest', name: 'WAR CHEST', text: '+40 GOLD AT THE START OF EACH ACT', camp: true },
+  { id: 'phoenix', name: 'PHOENIX FEATHER', text: 'LOSE A FIGHT: BACK TO THE MAP ON 20% HP INSTEAD (ONCE)', camp: true },
+  { id: 'magnet', name: 'COIN MAGNET', text: 'SKIPPING A SPELL GIVES 30 GOLD', camp: true },
+  { id: 'boots', name: 'TRAIL BOOTS', text: 'HEAL 3% ON EVERY NEW FLOOR', camp: true },
+  { id: 'giantbelt', name: "GIANT'S BELT", text: '+20% MAX HP, SHOPS COST +20%', camp: true },
+  { id: 'glass', name: 'GLASS EDGE', text: '+20% DAMAGE, -15% MAX HP', camp: true },
+  { id: 'bounty', name: 'BOUNTY POSTER', text: 'ELITES GIVE +40 GOLD', camp: true },
+  { id: 'root', name: 'RENEWAL ROOT', text: '+5% MAX HP AFTER EVERY ACT BOSS', camp: true },
 ];
+/** Relics that can turn up in a run: the base ones, and the camp ones bought. */
+export const relicPool = (meta: Meta = loadMeta()): Relic[] => RELICS.filter(r => !r.camp || ownsRelic(meta, r.id));
 export const relicOf = (id: string): Relic => RELICS.find(r => r.id === id) ?? RELICS[0];
 
 export const FLOORS = 7;
@@ -70,6 +85,16 @@ export interface ExpeditionRun {
   stats: RunStats;
   /** Rolls for rewards and shops, apart from the map's so a map plays the same whatever you buy. */
   roll: ReturnType<typeof seeded>;
+  /** Heat step (0 = none), the camp starting deck ('' = the class's basic one), and boss pay earned so far. */
+  heat: number;
+  starter: string;
+  earned: number;
+  /** Damage multiplier from camp boosts, fixed when the run starts. */
+  edge: number;
+  /** Rest-stop heal added by camp boosts. */
+  mending: number;
+  /** The win opened a new Heat step (shown at the end; not saved). */
+  heatUp?: boolean;
   /** How the run ended. */
   over: '' | 'dead' | 'won';
 }
@@ -126,7 +151,7 @@ const pick = <T>(list: T[], rand: () => number): T => list[Math.floor(rand() * l
  * Seven floors, three lanes, the boss above. Each node leads to the one straight above and sometimes a
  * neighbor; every node can be reached. Floor 1 is all fights, the floor under the boss all rest stops.
  */
-export function makeMap(seed: number, act = 0, seenEvents: string[] = []): MapNode[] {
+export function makeMap(seed: number, act = 0, heat = 0, seenEvents: string[] = []): MapNode[] {
   const A = ACTS[act] ?? ACTS[0];
   const rand = seeded((seed + act * 7919) ^ 0x5eed);
   const nodes: MapNode[] = [];
@@ -140,10 +165,12 @@ export function makeMap(seed: number, act = 0, seenEvents: string[] = []): MapNo
       else if (fl >= 2) {
         const r = rand();
         if (!shop && fl <= 4 && r < 0.2) { kind = 'shop'; shop = true; }
-        else if (elites < 2 && fl >= 2 && r > 0.72) { kind = 'elite'; elites++; }
+        else if (elites < (heat >= 2 ? 3 : 2) && fl >= 2 && r > (heat >= 2 ? 0.6 : 0.72)) { kind = 'elite'; elites++; }
         else if (fl === 3 && r < 0.38) kind = 'rest';
       }
       const pack = kind === 'fight' ? pick(fl < 3 ? A.early : A.late, rand).slice() : kind === 'elite' ? pick(A.elites, rand).slice() : [];
+      // Heat 8: later packs short of three bring one more of the act's early monsters
+      if (heat >= 8 && kind === 'fight' && fl >= 3 && pack.length < 3) pack.push(pick(pick(A.early, rand), rand));
       const n: MapNode = { id: nodes.length, floor: fl, lane, kind, next: [], pack };
       nodes.push(n);
       grid[fl].push(n);
@@ -151,6 +178,8 @@ export function makeMap(seed: number, act = 0, seenEvents: string[] = []): MapNo
   }
   // make sure the act has its shop and at least one elite
   if (!shop) { const n = grid[3][Math.floor(rand() * 3)]; n.kind = 'shop'; n.pack = []; }
+  // Heat 2: at least two elites an act
+  if (heat >= 2 && nodes.filter(n => n.kind === 'elite').length < 2) { const n = grid[5].find(x => x.kind === 'fight'); if (n) { n.kind = 'elite'; n.pack = pick(A.elites, rand).slice(); } }
   if (!nodes.some(n => n.kind === 'elite')) {
     // never over the shop
     const spots = grid[4].filter(n => n.kind !== 'shop'), n = spots[Math.floor(rand() * spots.length)];
@@ -185,13 +214,21 @@ export function choices(run: ExpeditionRun): MapNode[] {
   return run.map[run.at].next.map(id => run.map[id]);
 }
 
-export function newRun(cls: ClassId, skin: string, seed = randomSeed()): ExpeditionRun {
-  const maxHp = TUNING.hp[cls];
+export interface RunSetup { heat?: number; starter?: string }
+
+/** A fresh run. Camp boosts apply; `starter` must be a camp starting deck of this class (else the basic one). */
+export function newRun(cls: ClassId, skin: string, seed = randomSeed(), setup: RunSetup = {}, meta: Meta = loadMeta()): ExpeditionRun {
+  const heat = Math.max(0, Math.min(MAX_HEAT, Math.floor(setup.heat ?? 0)));
+  const maxHp = Math.round(TUNING.hp[cls] * (1 + boostValue(meta, 'hide')));
+  const st = setup.starter ? starterOf(setup.starter) : null;
+  const starter = st && st.cls === cls ? st : null;
   const run: ExpeditionRun = {
     cls, skin, seed, act: 0, map: [], at: -1, path: [],
-    hp: maxHp, maxHp, gold: 50, deck: expeditionStarter(cls), relics: [], events: [], removeCost: PRICE.remove,
+    hp: maxHp, maxHp, gold: 50 + boostValue(meta, 'purse') - (heat >= 3 ? 25 : 0),
+    deck: starter ? { ...starter.cards } : expeditionStarter(cls), relics: [], events: [], removeCost: PRICE.remove,
     stats: { fights: 0, elites: 0, kills: 0, dealt: 0, taken: 0, secs: 0, floors: 0 },
     roll: seeded(seed ^ 0xa11),
+    heat, starter: starter?.id ?? '', earned: 0, edge: 1 + boostValue(meta, 'edge'), mending: boostValue(meta, 'mending'),
     over: '',
   };
   setMap(run);
@@ -200,9 +237,20 @@ export function newRun(cls: ClassId, skin: string, seed = randomSeed()): Expedit
 
 /** Lay out the current act's map and note its events as seen. */
 function setMap(run: ExpeditionRun): void {
-  run.map = makeMap(run.seed, run.act, run.events);
+  run.map = makeMap(run.seed, run.act, run.heat, run.events);
   for (const n of run.map) if (n.event) run.events.push(n.event);
 }
+
+/** Shop price multiplier: Heat 3, the badge and the belt. */
+export const priceMult = (run: ExpeditionRun): number =>
+  (run.heat >= 3 ? 1.15 : 1) * (has(run, 'badge') ? 0.8 : 1) * (has(run, 'giantbelt') ? 1.2 : 1);
+
+/** Share of max HP a rest stop heals. */
+export const restShare = (run: ExpeditionRun): number =>
+  has(run, 'moonwell') ? 0.5 + run.mending : REST_HEAL - (run.heat >= 5 ? 0.1 : 0) + run.mending;
+
+/** Gold for skipping a spell reward. */
+export const skipGold = (run: ExpeditionRun): number => (has(run, 'magnet') ? 30 : 10);
 
 /** After an act's boss: the next act's map, and a full heal. False after the last act (the run is won). */
 export function nextAct(run: ExpeditionRun): boolean {
@@ -211,7 +259,10 @@ export function nextAct(run: ExpeditionRun): boolean {
   setMap(run);
   run.at = -1;
   run.path = [];
-  run.hp = run.maxHp;
+  if (has(run, 'root')) run.maxHp += Math.round(run.maxHp * 0.05);
+  // Heat 7: only up to 75% between acts
+  run.hp = run.heat >= 7 ? Math.max(run.hp, Math.round(run.maxHp * 0.75)) : run.maxHp;
+  if (has(run, 'chest')) run.gold += 40;
   return true;
 }
 
@@ -229,7 +280,7 @@ export function canTake(run: ExpeditionRun, card: CardDef): boolean {
 }
 
 /** Spell choices after a win: common/uncommon odds by node, Legendaries from the boss. No repeats. */
-export function spellChoices(run: ExpeditionRun, kind: NodeKind, n = has(run, 'clover') ? 4 : 3): string[] {
+export function spellChoices(run: ExpeditionRun, kind: NodeKind, n = (has(run, 'clover') ? 4 : 3) - (run.heat >= 9 ? 1 : 0)): string[] {
   const pool = Object.values(CARDS).filter(c => c.cls === run.cls && canTake(run, c));
   const out: string[] = [];
   for (let tries = 0; out.length < n && tries < 80; tries++) {
@@ -245,22 +296,23 @@ export function spellChoices(run: ExpeditionRun, kind: NodeKind, n = has(run, 'c
 
 export function goldFor(run: ExpeditionRun, kind: NodeKind): number {
   const base = kind === 'boss' ? 100 : kind === 'elite' ? 40 : 15 + Math.floor(run.roll() * 11);
-  return base + (has(run, 'tally') ? 5 : 0);
+  return Math.round(base * (has(run, 'idol') ? 1.25 : 1)) + (has(run, 'tally') ? 5 : 0) + (kind === 'elite' && has(run, 'bounty') ? 40 : 0);
 }
 
 /** A relic you don't have yet (null when you have them all). */
 export function rollRelic(run: ExpeditionRun, not: string[] = []): string | null {
-  const left = RELICS.filter(r => !run.relics.includes(r.id) && !not.includes(r.id));
+  const left = relicPool().filter(r => !run.relics.includes(r.id) && !not.includes(r.id));
   return left.length ? pick(left, run.roll).id : null;
 }
 
 export function addRelic(run: ExpeditionRun, id: string): void {
   if (run.relics.includes(id)) return;
   run.relics.push(id);
-  if (id === 'heartwood') {
-    const more = Math.round(run.maxHp * 0.1);
+  const grow = id === 'heartwood' ? 0.1 : id === 'giantbelt' ? 0.2 : id === 'glass' ? -0.15 : 0;
+  if (grow) {
+    const more = Math.round(run.maxHp * grow);
     run.maxHp += more;
-    run.hp += more;
+    run.hp = Math.max(1, Math.min(run.maxHp, run.hp + more));
   }
 }
 
@@ -285,12 +337,12 @@ export function stock(run: ExpeditionRun): ShopItem[] {
   const items: ShopItem[] = [];
   const add = (rarity: CardDef['rarity']): void => {
     const of = pool.filter(c => c.rarity === rarity && !items.some(i => i.id === c.id));
-    if (of.length) { const c = pick(of, run.roll); items.push({ kind: 'spell', id: c.id, price: PRICE[rarity as 'common'] ?? 40, sold: false }); }
+    if (of.length) { const c = pick(of, run.roll); items.push({ kind: 'spell', id: c.id, price: Math.round((PRICE[rarity as 'common'] ?? 40) * priceMult(run)), sold: false }); }
   };
   add('common'); add('common'); add(run.roll() < 0.35 ? 'legendary' : 'uncommon');
   const r1 = rollRelic(run), r2 = rollRelic(run, r1 ? [r1] : []);
-  for (const r of [r1, r2]) if (r) items.push({ kind: 'relic', id: r, price: PRICE.relic, sold: false });
-  items.push({ kind: 'remove', id: 'remove', price: run.removeCost, sold: false });
+  for (const r of [r1, r2]) if (r) items.push({ kind: 'relic', id: r, price: Math.round(PRICE.relic * priceMult(run)), sold: false });
+  items.push({ kind: 'remove', id: 'remove', price: Math.round(run.removeCost * priceMult(run)), sold: false });
   return items;
 }
 
@@ -306,7 +358,13 @@ export function makeFight(run: ExpeditionRun, pack: string[], seed = randomSeed(
   const me = b.f[0];
   me.maxHp = run.maxHp;
   me.hp = Math.max(1, run.hp);
-  if (has(run, 'whetstone')) me.power = 1.1;
+  me.power = run.edge * (has(run, 'whetstone') ? 1.1 : 1) * (has(run, 'glass') ? 1.2 : 1);
+  // Heat: tougher monsters (a monster's tier multiplies all its damage)
+  const h = heatMobs(run.heat, ACTS.some(a => pack.includes(a.boss)));
+  if (h.hp !== 1 || h.dmg !== 1) for (const m of b.mobs) {
+    m.hp = m.maxHp = Math.round(m.maxHp * h.hp);
+    if (m.mob) m.mob.tier *= h.dmg;
+  }
   if (has(run, 'ironbark')) b.addShield(me, 'barrier', 400, 30);
   if (has(run, 'drum')) me.res = Math.min(Math.max(me.resMax, 5), me.res + 2);
   return b;
@@ -421,7 +479,11 @@ export function loadRun(): { run: ExpeditionRun; spot: RunSpot; savedAt: number 
     cls: r.cls as ClassId, skin: r.skin, seed: r.seed, act: r.act, map, at: r.at, path: r.path as number[],
     hp: Math.min(r.hp, r.maxHp), maxHp: r.maxHp, gold: r.gold, deck, relics: r.relics.filter(id => RELICS.some(x => x.id === id)),
     events: strs(r.events) ? r.events : map.flatMap(n => (n.event ? [n.event] : [])),
-    removeCost: r.removeCost, stats, roll, over: '',
+    removeCost: r.removeCost, stats, roll,
+    // runs saved before meta progression have none of these
+    heat: int(r.heat, 0, MAX_HEAT) ? r.heat : 0, starter: typeof r.starter === 'string' ? r.starter : '', earned: int(r.earned) ? r.earned : 0,
+    edge: num(r.edge) && r.edge >= 1 && r.edge < 2 ? r.edge : 1, mending: num(r.mending) && r.mending >= 0 && r.mending < 1 ? r.mending : 0,
+    over: '',
   };
   return { run, spot, savedAt: num(s.savedAt) ? s.savedAt : 0 };
 }

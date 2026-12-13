@@ -500,6 +500,26 @@ flowchart LR
 
 The map's QUIT opens SAVE AND QUIT / KEEP GOING / ABANDON RUN (abandoning asks twice); a fight's pause menu has SAVE AND QUIT, which picks up at the start of that fight. Tests: `tests/expeditionSave.ts`.
 
+### Progress between runs (Renown, camp, Heat)
+
+```mermaid
+flowchart LR
+  title["Title > EXPEDITION MODE"] --> camp["scenes/camp.ts<br/>BASE CAMP"]
+  camp --> shop["CAMP SHOP<br/>relics, decks, boosts"]
+  camp --> sel["fighter select"] --> setup["RunSetupScene<br/>starting deck + Heat"] --> map["run"]
+  map -- "act boss beaten: earn()" --> meta[(save.json<br/>expeditionMeta)]
+  map -- "last boss: winHeat()" --> meta
+  shop -- "buy()" --> meta
+  meta -- "newRun(): boosts, deck, Heat" --> map
+```
+
+| File | What it holds |
+| --- | --- |
+| `game/expeditionMeta.ts` | Renown (`earn`, `bossPay`), camp shop (`buy`, `PRICE`, `BOOSTS`, `campStarters`), Heat ladder (`HEAT_RULES`, `heatMobs`, `winHeat`, `heatOpen`), the `expeditionMeta` save section (`loadMeta` checks every field) |
+| `scenes/camp.ts` | BASE CAMP and CAMP SHOP screens |
+
+Act bosses pay Renown (10 / 15 / 25, +10% per Heat step) the moment they fall, so a run lost later keeps it. Camp relics are `RELICS` entries with `camp: true`; `relicPool()` leaves them out until bought. Heat is per class: winning the whole Expedition at Heat N opens N+1 for that class. A run carries its `heat`, `starter`, `earned`, and the boost values fixed at its start (`edge`, `mending`), so camp purchases mid-run don't change it. Heat reaches monsters through `makeFight` (HP, and `mob.tier`, which multiplies every monster hit). Tests: `tests/expeditionMeta.ts`.
+
 - `makeFight` builds a normal `Battle` with the run's class, deck and HP; `setupPack` takes the right-hand fighter off the field and places up to three monsters (`b.mobs`, `b.f[1]` = the first). With mobs, `foes()`, `everyone()` and `retarget()` widen targeting and `packKo()` ends the fight when the pack is down.
 - A monster is a `Fighter` with a plain-data `mob: MobState`; its brain (`MOB_BRAINS.get(kind).tick`, Battle Network virus style, every hit telegraphed) lives outside the state, and delayed hits are effect records (`mob.hit` etc.), so rollcheck rules still hold.
 - Event rooms: `makeMap` swaps 3 or 4 fights on floors 2 to 6 (one a floor) for events from the act's pool plus the any-act ones; `run.events` keeps each to once a run. A fight choice reuses `ExpeditionBattleScene` with the node made an elite, so it pays like one. Events never take HP below 1.
