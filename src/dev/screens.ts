@@ -24,6 +24,8 @@ import { LabScene } from '../scenes/lab';
 import { ArtLabScene } from '../scenes/artLab';
 import { ArcadeLadderScene, ArcadeClearScene } from '../scenes/arcade';
 import { ExpeditionMapScene, ExpeditionBattleScene, RewardScene, RestScene, ShopScene, DeckScene, RunOverScene, ExpeditionContinueScene } from '../scenes/expedition';
+import { EventScene, SpellPickScene } from '../scenes/expeditionEvent';
+import { pickChoices } from '../game/expeditionEvents';
 import { newRun, addRelic, addSpell, makeFight, nextAct, saveRun, type ExpeditionRun } from '../game/expedition';
 import { MOBS } from '../game/mobs';
 import { buildLadder, type ArcadeRun } from '../game/arcade';
@@ -73,6 +75,11 @@ function expRun(floors = 0, act = 0): ExpeditionRun {
   }
   if (floors > 2) { addRelic(r, 'whetstone'); addRelic(r, 'sapflask'); addSpell(r, 'flamestrike'); r.gold = 137; r.hp = Math.round(r.maxHp * 0.62); }
   return r;
+}
+/** An event room three floors into the run. */
+function expEvent(id: string): EventScene {
+  const r = expRun(3);
+  return new EventScene(r, { ...r.map[r.at], kind: 'event', pack: [], event: id });
 }
 /** An Expedition fight against `pack`, the Draw screen closed and a few seconds in. */
 function expFight(pack: string[], secs = 3, act = 0): void {
@@ -460,6 +467,20 @@ export const screens: Record<string, () => void> = {
   'exp-shop': () => setScene(new ShopScene(expRun(3))),
   'exp-deck': () => setScene(new DeckScene(expRun(3), 'view')),
   'exp-deck-remove': () => setScene(new DeckScene(expRun(3), 'remove')),
+  // event rooms: the choices (a fight, a gamble, a blocked choice), what happened, the deck picks
+  ...Object.fromEntries(['alpha', 'fairyring', 'grave', 'skull', 'peddler', 'altar', 'adventurer'].map(id => [`exp-event-${id}`, () => setScene(expEvent(id))])),
+  'exp-event-poor': () => { const s = expEvent('peddler'); s.sel = 1; (s as unknown as { run: ExpeditionRun }).run.gold = 10; setScene(s); },
+  'exp-event-result': () => { const s = expEvent('shrine'); s.result = ['RELIC: IRONBARK - START FIGHTS WITH A 400 SHIELD', 'LOST 690 HP']; setScene(s); },
+  'exp-event-pick': () => { const r = expRun(3); setScene(new SpellPickScene(r, pickChoices(r, 'legendary'), 'PICK A LEGENDARY', () => undefined)); },
+  'exp-deck-copy': () => setScene(new DeckScene(expRun(3), 'copy')),
+  // one floor up, next to an event room, which is picked on the map
+  'exp-map-event': () => {
+    const r = expRun(), from = r.map.find(n => n.floor === 0 && n.next.some(id => r.map[id].kind === 'event'))!;
+    r.at = from.id; r.path.push(from.id); r.stats.floors = 1;
+    const s = new ExpeditionMapScene(r);
+    s.sel = from.next.map(id => r.map[id]).sort((a, b) => a.lane - b.lane).findIndex(n => n.kind === 'event');
+    setScene(s);
+  },
   'exp-over': () => { const r = expRun(3); r.over = 'dead'; r.stats.kills = 7; r.stats.secs = 213; r.stats.dealt = 18240; setScene(new RunOverScene(r)); },
   'exp-won': () => { const r = expRun(3, 2); r.over = 'won'; r.stats.floors = 24; r.stats.kills = 19; r.stats.secs = 812; setScene(new RunOverScene(r)); },
   'training': () => { setScene(new TrainingScene(match({ p1: 'rogue', cpu: 'warrior' }))); run(1); },

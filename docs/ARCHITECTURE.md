@@ -110,6 +110,7 @@ flowchart TD
 | `assets/fx` | baked effect sheets (PNG strip + JSON frames) per class and `impact` | `src/fx/sheet.ts` |
 | `assets/fighters` | 48px PixelLab fighters, `-portrait` art, JSON palettes and frame lists | `art/pl/`, `art/paletteImage.ts` |
 | `assets/monsters` | Expedition monster sprites | `art/mobSprites.ts` |
+| `assets/events` | Expedition event room paintings (144px PixelLab, one per event id) | `scenes/expeditionEvent.ts` |
 | `assets/cards` (+ `small/`) | 40px spell icons and their small versions | `art/cardIcons.ts` |
 | `assets/sprites` | pets and emblems | `art/paletteImage.ts` |
 | `assets/ui` | the pixel font; `fonts/` retro + gold glyph masks, `splash/` lettering, `queue-chip.png` (#145) | `engine/font.ts`, `engine/artFont.ts`, `game/combatArt.ts` |
@@ -453,6 +454,8 @@ flowchart LR
   sel[Fighter select] --> nr["newRun(cls, skin, seed)<br/>10-spell starter, 50 gold"] --> map["ExpeditionMapScene<br/>7 floors × 3 lanes + boss<br/>makeMap(seed, act)"]
   map --> shop["Shop<br/>spells, relics, removal"] --> map
   map --> rest["Rest stop<br/>heal 30% or remove a spell"] --> map
+  map --> ev["Event room<br/>story + 2-3 choices"] --> map
+  ev -- opt-in fight --> fight
   map --> fight["Fight / elite / boss<br/>ExpeditionBattleScene"]
   fight -- lose --> over[Run over]
   fight -- win --> rew["Reward<br/>spell, gold; elite relic"] --> map
@@ -474,6 +477,8 @@ flowchart LR
 | `game/expedition.ts` | The run as plain data (`ExpeditionRun`): `ACTS`, `makeMap`, `choices`, rewards, relics, shop stock, `makeFight` |
 | `game/mobs.ts` | `MOBS` (HP, start column, rank, blurb) and each monster's brain in `MOB_BRAINS`; `setupPack` puts a pack on the field |
 | `scenes/expedition.ts` | Map, fight, reward, rest, shop, deck and run-over screens |
+| `game/expeditionEvents.ts` | `EVENTS`: event rooms as plain data (choices with a cost, an `Outcome` or a marked `gamble`); `pickEvents`, `blocked`, `applyOutcome` |
+| `scenes/expeditionEvent.ts` | The event room screen and the 1-of-3 spell pick it opens |
 | `art/mobSprites.ts` | Monster sprites read from `assets/monsters` (PixelLab, 48px regulars / 56px elites / 80px bosses at 2 sprite px per world px), baked per tint like the fighters |
 | `art/cardIcons.ts` | Spell icons: 40px PixelLab art from `assets/cards` and small versions from `assets/cards/small` for thumbnails |
 | `content/stages/crypt.ts` | The Crypt stage (`registerExtraStage`) |
@@ -497,6 +502,7 @@ The map's QUIT opens SAVE AND QUIT / KEEP GOING / ABANDON RUN (abandoning asks t
 
 - `makeFight` builds a normal `Battle` with the run's class, deck and HP; `setupPack` takes the right-hand fighter off the field and places up to three monsters (`b.mobs`, `b.f[1]` = the first). With mobs, `foes()`, `everyone()` and `retarget()` widen targeting and `packKo()` ends the fight when the pack is down.
 - A monster is a `Fighter` with a plain-data `mob: MobState`; its brain (`MOB_BRAINS.get(kind).tick`, Battle Network virus style, every hit telegraphed) lives outside the state, and delayed hits are effect records (`mob.hit` etc.), so rollcheck rules still hold.
+- Event rooms: `makeMap` swaps 3 or 4 fights on floors 2 to 6 (one a floor) for events from the act's pool plus the any-act ones; `run.events` keeps each to once a run. A fight choice reuses `ExpeditionBattleScene` with the node made an elite, so it pays like one. Events never take HP below 1.
 - In-battle relics (+10% damage, 400 shield, +2 resource) apply in `makeFight`. The map rolls from `seeded(seed + act)`, rewards and shops from `run.roll`, so a map plays the same whatever you buy.
 
 ## CPU AI and styles

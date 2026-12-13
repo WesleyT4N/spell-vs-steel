@@ -10,8 +10,9 @@ import { Battle } from './battle';
 import { setupPack, MOBS } from './mobs';
 import { getSave, setSave } from '../engine/save';
 import { PLAYABLE } from './classes';
+import { pickEvents, EVENTS } from './expeditionEvents';
 
-export type NodeKind = 'fight' | 'elite' | 'rest' | 'shop' | 'boss';
+export type NodeKind = 'fight' | 'elite' | 'rest' | 'shop' | 'event' | 'boss';
 
 export interface MapNode {
   id: number;
@@ -23,6 +24,8 @@ export interface MapNode {
   next: number[];
   /** Monster ids for fight, elite and boss nodes. */
   pack: string[];
+  /** The event's id, for event nodes (src/game/expeditionEvents.ts). */
+  event?: string;
 }
 
 export interface Relic { id: string; name: string; text: string }
@@ -61,6 +64,8 @@ export interface ExpeditionRun {
   gold: number;
   deck: DeckCounts;
   relics: string[];
+  /** Events already placed on this run's maps, so none comes up twice. */
+  events: string[];
   removeCost: number;
   stats: RunStats;
   /** Rolls for rewards and shops, apart from the map's so a map plays the same whatever you buy. */
@@ -121,7 +126,7 @@ const pick = <T>(list: T[], rand: () => number): T => list[Math.floor(rand() * l
  * Seven floors, three lanes, the boss above. Each node leads to the one straight above and sometimes a
  * neighbor; every node can be reached. Floor 1 is all fights, the floor under the boss all rest stops.
  */
-export function makeMap(seed: number, act = 0): MapNode[] {
+export function makeMap(seed: number, act = 0, seenEvents: string[] = []): MapNode[] {
   const A = ACTS[act] ?? ACTS[0];
   const rand = seeded((seed + act * 7919) ^ 0x5eed);
   const nodes: MapNode[] = [];
@@ -146,7 +151,21 @@ export function makeMap(seed: number, act = 0): MapNode[] {
   }
   // make sure the act has its shop and at least one elite
   if (!shop) { const n = grid[3][Math.floor(rand() * 3)]; n.kind = 'shop'; n.pack = []; }
-  if (!nodes.some(n => n.kind === 'elite')) { const n = grid[4][Math.floor(rand() * 3)]; n.kind = 'elite'; n.pack = pick(A.elites, rand).slice(); }
+  if (!nodes.some(n => n.kind === 'elite')) {
+    // never over the shop
+    const spots = grid[4].filter(n => n.kind !== 'shop'), n = spots[Math.floor(rand() * spots.length)];
+    n.kind = 'elite'; n.pack = pick(A.elites, rand).slice();
+  }
+  // three or four event rooms in place of fights, on floors 2 to 6, at most one a floor
+  const floors = [1, 2, 3, 4, 5].filter(fl => grid[fl].some(n => n.kind === 'fight'));
+  for (let i = floors.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [floors[i], floors[j]] = [floors[j], floors[i]]; }
+  const ids = pickEvents(A.id, rand() < 0.5 ? 3 : 4, rand, seenEvents);
+  ids.forEach((id, i) => {
+    const fl = floors[i];
+    if (fl === undefined) return;
+    const fights = grid[fl].filter(n => n.kind === 'fight'), n = fights[Math.floor(rand() * fights.length)];
+    n.kind = 'event'; n.pack = []; n.event = id;
+  });
   const boss: MapNode = { id: nodes.length, floor: BOSS_FLOOR, lane: 1, kind: 'boss', next: [], pack: [A.boss] };
   nodes.push(boss);
   for (let fl = 0; fl < FLOORS - 1; fl++) {
@@ -168,20 +187,28 @@ export function choices(run: ExpeditionRun): MapNode[] {
 
 export function newRun(cls: ClassId, skin: string, seed = randomSeed()): ExpeditionRun {
   const maxHp = TUNING.hp[cls];
-  return {
-    cls, skin, seed, act: 0, map: makeMap(seed, 0), at: -1, path: [],
-    hp: maxHp, maxHp, gold: 50, deck: expeditionStarter(cls), relics: [], removeCost: PRICE.remove,
+  const run: ExpeditionRun = {
+    cls, skin, seed, act: 0, map: [], at: -1, path: [],
+    hp: maxHp, maxHp, gold: 50, deck: expeditionStarter(cls), relics: [], events: [], removeCost: PRICE.remove,
     stats: { fights: 0, elites: 0, kills: 0, dealt: 0, taken: 0, secs: 0, floors: 0 },
     roll: seeded(seed ^ 0xa11),
     over: '',
   };
+  setMap(run);
+  return run;
+}
+
+/** Lay out the current act's map and note its events as seen. */
+function setMap(run: ExpeditionRun): void {
+  run.map = makeMap(run.seed, run.act, run.events);
+  for (const n of run.map) if (n.event) run.events.push(n.event);
 }
 
 /** After an act's boss: the next act's map, and a full heal. False after the last act (the run is won). */
 export function nextAct(run: ExpeditionRun): boolean {
   if (run.act >= ACTS.length - 1) return false;
   run.act++;
-  run.map = makeMap(run.seed, run.act);
+  setMap(run);
   run.at = -1;
   run.path = [];
   run.hp = run.maxHp;
@@ -285,18 +312,26 @@ export function makeFight(run: ExpeditionRun, pack: string[], seed = randomSeed(
   return b;
 }
 
+/** The pack an event room's fight choice brings (null when the node is no event, or its event has no fight). */
+export function eventFightPack(node: MapNode | undefined): string[] | null {
+  const ev = node?.kind === 'event' ? EVENTS.find(e => e.id === node.event) : undefined;
+  return ev?.choices.find(c => c.outcome?.fight)?.outcome?.fight?.slice() ?? null;
+}
+
 // ---------- saving the run ----------
 
 /**
  * Where a saved run picks up. `map`: choosing the next node. `node`: inside the node you stand on (a fight starts
  * over from the HP you came in with, a rest stop opens again). `shop`: the shop, with what it had and what was sold.
- * `reward`: the spoils after a win (gold and any relic already added), still to pick a spell.
+ * `reward`: the spoils after a win (gold and any relic already added), still to pick a spell. `eventFight`: the
+ * fight an event room's choice started (an event room itself saves as `node` until a choice is made, then `map`).
  */
 export type RunSpot =
   | { at: 'map' }
   | { at: 'node' }
   | { at: 'shop'; items: ShopItem[] }
-  | { at: 'reward'; gold: number; relic: string | null; offer: string[] };
+  | { at: 'reward'; gold: number; relic: string | null; offer: string[] }
+  | { at: 'eventFight' };
 
 /** Bump when the saved run changes shape. Older saved runs are dropped (they are short-lived), newer ones too. */
 export const RUN_SAVE_VERSION = 1;
@@ -328,14 +363,17 @@ const strs = (v: unknown): v is string[] => Array.isArray(v) && v.every(x => typ
 
 function readNode(v: unknown, i: number, size: number): MapNode | null {
   if (!isO(v) || v.id !== i || !int(v.floor, 0, BOSS_FLOOR) || !int(v.lane, 0, 2)) return null;
-  if (!['fight', 'elite', 'rest', 'shop', 'boss'].includes(v.kind as string)) return null;
+  if (!['fight', 'elite', 'rest', 'shop', 'event', 'boss'].includes(v.kind as string)) return null;
   if (!Array.isArray(v.next) || !v.next.every(n => int(n, 0, size - 1)) || !strs(v.pack) || !v.pack.every(id => MOBS[id])) return null;
-  return { id: i, floor: v.floor, lane: v.lane, kind: v.kind as NodeKind, next: v.next as number[], pack: v.pack };
+  if (v.kind === 'event' && !EVENTS.some(e => e.id === v.event)) return null;
+  const n: MapNode = { id: i, floor: v.floor, lane: v.lane, kind: v.kind as NodeKind, next: v.next as number[], pack: v.pack };
+  if (v.kind === 'event') n.event = v.event as string;
+  return n;
 }
 
 function readSpot(v: unknown): RunSpot | null {
   if (!isO(v)) return null;
-  if (v.at === 'map' || v.at === 'node') return { at: v.at };
+  if (v.at === 'map' || v.at === 'node' || v.at === 'eventFight') return { at: v.at };
   if (v.at === 'shop' && Array.isArray(v.items)) {
     const items: ShopItem[] = [];
     for (const it of v.items) {
@@ -376,11 +414,13 @@ export function loadRun(): { run: ExpeditionRun; spot: RunSpot; savedAt: number 
   for (const key of Object.keys(stats) as Array<keyof RunStats>) if (num(st[key]) && st[key] >= 0) stats[key] = st[key];
   const spot = readSpot(s.spot);
   if (!spot || (spot.at !== 'map' && r.at < 0)) return bad();
+  if (spot.at === 'eventFight' && !eventFightPack(map[r.at])) return bad();
   const roll = seeded(0);
   roll.setState(r.rollState);
   const run: ExpeditionRun = {
     cls: r.cls as ClassId, skin: r.skin, seed: r.seed, act: r.act, map, at: r.at, path: r.path as number[],
     hp: Math.min(r.hp, r.maxHp), maxHp: r.maxHp, gold: r.gold, deck, relics: r.relics.filter(id => RELICS.some(x => x.id === id)),
+    events: strs(r.events) ? r.events : map.flatMap(n => (n.event ? [n.event] : [])),
     removeCost: r.removeCost, stats, roll, over: '',
   };
   return { run, spot, savedAt: num(s.savedAt) ? s.savedAt : 0 };
