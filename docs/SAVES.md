@@ -12,6 +12,7 @@ flowchart LR
     match[match.ts last setup] --> S
     arcade[arcade.ts bests] --> S
     exp[expedition.ts run in progress] --> S
+    meta[expeditionMeta.ts Renown, camp, Heat] --> S
     scenes[training, tutorial] --> S
     touch[touch.ts pad size, left-handed, vibration] --> S
     replays[replays] -->|getReplays / setReplays| S
