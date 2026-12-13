@@ -14,7 +14,7 @@ import { CARDS } from '../game/cards';
 import { CLASS_INFO } from '../game/classes';
 import {
   choices, makeFight, spellChoices, goldFor, rollRelic, addRelic, addSpell, removeSpell, heal, stock, relicOf, has, newRun,
-  BOSS_FLOOR, RUN_FLOORS, actOf, nextAct, saveRun, clearRun, loadRun, ACTS, restShare, skipGold, type RunSetup,
+  BOSS_FLOOR, RUN_FLOORS, actOf, nextAct, saveRun, clearRun, loadRun, ACTS, restShare, skipGold, eventFightPack, type RunSetup,
   type ExpeditionRun, type MapNode, type NodeKind, type ShopItem, type RunSpot,
 } from '../game/expedition';
 import { UW, P, screenRect, mix, type Ctx } from '../engine/gfx';
@@ -26,19 +26,22 @@ import { win, plaque, banner, disc, PAPER, INK, INK2, TRIM, RED_INK, BLUE_INK, G
 import { drawCardFace, drawCardDetail, CARD_W, CARD_H } from './cardView';
 import type { RoundRecord } from '../game/stats';
 import type { ReplayMode } from '../game/replay';
+import { EventScene } from './expeditionEvent';
+import { copyable } from '../game/expeditionEvents';
 import { bossPay, earn, winHeat, loadMeta, heatOpen, campStarters, CURRENCY, MAX_HEAT, HEAT_RULES } from '../game/expeditionMeta';
 
-const KIND_NAME: Record<NodeKind, string> = { fight: 'FIGHT', elite: 'ELITE', rest: 'REST STOP', shop: 'SHOP', boss: 'BOSS' };
+const KIND_NAME: Record<NodeKind, string> = { fight: 'FIGHT', elite: 'ELITE', rest: 'REST STOP', shop: 'SHOP', event: 'EVENT', boss: 'BOSS' };
 const KIND_TEXT: Record<NodeKind, string[]> = {
   fight: ['A PACK OF MONSTERS.', 'WIN: GOLD + A SPELL.'],
   elite: ['A TOUGH MONSTER.', 'WIN: GOLD, A RELIC', 'AND A RARER SPELL.'],
   rest: ['HEAL OR REMOVE', 'A SPELL.'],
   shop: ['BUY SPELLS, RELICS', 'OR A REMOVAL.'],
+  event: ['SOMETHING STRANGE.', 'A STORY AND', 'A CHOICE.'],
   boss: ['THE ACT BOSS.', 'WIN: A LEGENDARY.'],
 };
 
 /** The act's stage behind the run's menus, washed out so the parchment reads. */
-function backdrop(c: Ctx, tick: number, run: ExpeditionRun): void {
+export function backdrop(c: Ctx, tick: number, run: ExpeditionRun): void {
   useStage(actOf(run).stage);
   drawStage(c, getArena(), tick);
   c.fillStyle = 'rgba(40,20,0,0.45)';
@@ -46,7 +49,7 @@ function backdrop(c: Ctx, tick: number, run: ExpeditionRun): void {
 }
 
 /** HP, gold, deck size and relics in one line. */
-function runLine(run: ExpeditionRun): string {
+export function runLine(run: ExpeditionRun): string {
   return `HP ${Math.ceil(run.hp)}/${run.maxHp}   GOLD ${run.gold}   DECK ${Object.values(run.deck).reduce((a, b) => a + b, 0)}`;
 }
 
@@ -95,6 +98,12 @@ function drawNodeIcon(ui: Ctx, n: MapNode, cx: number, cy: number, look: NodeLoo
     // a coin purse
     P(ui, INK, cx - 6 * z, cy - 3 * z, 12 * z, 10 * z); P(ui, '#ac7c00', cx - 5 * z, cy - 2 * z, 10 * z, 8 * z); P(ui, INK, cx - 3 * z, cy - 6 * z, 6 * z, 3 * z);
     P(ui, GOLD, cx - 2 * z, cy + z, 4 * z, 3 * z);
+  } else if (n.kind === 'event') {
+    // a question mark, inked
+    const ink = look === 'done' ? '#3c3c3c' : BLUE_INK;
+    P(ui, ink, cx - 3 * z, cy - 6 * z, 6 * z, 2 * z); P(ui, ink, cx + 2 * z, cy - 5 * z, 2 * z, 4 * z);
+    P(ui, ink, cx, cy - 2 * z, 3 * z, 2 * z); P(ui, ink, cx - z, cy - z, 2 * z, 3 * z); P(ui, ink, cx - z, cy + 4 * z, 2 * z, 2 * z);
+    P(ui, ink, cx - 4 * z, cy - 5 * z, 2 * z, 2 * z);
   }
   if (n.kind === 'elite' && z > 1) drawTextOutlined(ui, 'ELITE', cx - textWidth('ELITE') / 2, cy + r - 4, GOLD);
 }
@@ -131,6 +140,7 @@ export class ExpeditionMapScene implements Scene {
     if (n.kind !== 'shop') saveRun(run, { at: 'node' });
     if (n.kind === 'rest') { replaceScene(new RestScene(run)); return; }
     if (n.kind === 'shop') { replaceScene(new ShopScene(run)); return; }
+    if (n.kind === 'event') { replaceScene(new EventScene(run, n)); return; }
     stopMusic();
     useStage(actOf(run).stage);
     replaceScene(new ExpeditionBattleScene(run, n));
@@ -601,10 +611,11 @@ export class ShopScene implements Scene {
 /** Your run's spell deck: look through it, or pick one to remove (rest stop, shop). */
 export class DeckScene implements Scene {
   sel = 0;
-  constructor(private run: ExpeditionRun, private mode: 'view' | 'remove', private onRemove?: () => void) {}
+  constructor(private run: ExpeditionRun, private mode: 'view' | 'remove' | 'copy', private onRemove?: () => void) {}
   pad(): PadMode { return 'none'; }
   private get ids(): string[] {
-    return Object.keys(this.run.deck).sort((x, y) => {
+    const ids = this.mode === 'copy' ? copyable(this.run) : Object.keys(this.run.deck);
+    return ids.sort((x, y) => {
       const a = CARDS[x], b = CARDS[y], ca = typeof a.cost === 'number' ? a.cost : 6, cb = typeof b.cost === 'number' ? b.cost : 6;
       return ca - cb || a.name.localeCompare(b.name);
     });
@@ -616,18 +627,18 @@ export class DeckScene implements Scene {
     
     const act = pointerPick('card', this.sel, i => { this.sel = i; });
     // viewing, a click only reads the card; removing, a click removes it (a finger taps twice: once to pick, once to remove)
-    if (act >= 0) { if (this.mode === 'remove') this.remove(ids[act]); else this.sel = act; return; }
+    if (act >= 0) { if (this.mode !== 'view') this.remove(ids[act]); else this.sel = act; return; }
     const cols = 2;
     if (navPressed('up', dt)) { this.sel = (this.sel + n - cols) % n; sfx('move'); }
     if (navPressed('down', dt)) { this.sel = (this.sel + cols) % n; sfx('move'); }
     if (cols > 1 && (navPressed('left', dt) || navPressed('right', dt))) { this.sel = this.sel % 2 ? this.sel - 1 : Math.min(n - 1, this.sel + 1); sfx('move'); }
     if (wasPressed('back') || wasPressed('cast') || mouse.rclick) { sfx('back'); popScene(); return; }
-    if ((wasPressed('confirm') || wasPressed('attack')) && this.mode === 'remove') this.remove(ids[this.sel]);
+    if ((wasPressed('confirm') || wasPressed('attack')) && this.mode !== 'view') this.remove(ids[this.sel]);
   }
 
   private remove(id: string | undefined): void {
     if (!id) return;
-    removeSpell(this.run, id);
+    if (this.mode === 'copy') addSpell(this.run, id); else removeSpell(this.run, id);
     sfx('confirm');
     this.onRemove?.();
     popScene();
@@ -637,7 +648,7 @@ export class DeckScene implements Scene {
     backdrop(c, tick, this.run);
     const ids = this.ids, run = this.run, total = Object.values(run.deck).reduce((a, b) => a + b, 0);
     this.sel = Math.min(this.sel, ids.length - 1);
-    const title = this.mode === 'remove' ? 'REMOVE A SPELL' : `YOUR DECK (${total})`;
+    const title = this.mode === 'remove' ? 'REMOVE A SPELL' : this.mode === 'copy' ? 'COPY A SPELL' : `YOUR DECK (${total})`;
     const card = CARDS[ids[this.sel]];
     
     banner(ui, title, UW / 2, 3);
@@ -654,7 +665,8 @@ export class DeckScene implements Scene {
       drawCardFace(ui, card, px + Math.round((pw - CARD_W) / 2), y0 + 8, { lit: true });
       drawCardDetail(ui, card, px + 8, y0 + CARD_H + 18, pw - 16, 1);
     }
-    hint(ui, this.mode === 'remove' ? `${touchActive() ? 'TAP TWICE' : 'CLICK'} OR ${k('attack')}: REMOVE   ${k('cast')}: BACK` : `${k('cast')}: BACK`);
+    const verb = this.mode === 'copy' ? 'COPY' : 'REMOVE';
+    hint(ui, this.mode !== 'view' ? `${touchActive() ? 'TAP TWICE' : 'CLICK'} OR ${k('attack')}: ${verb}   ${k('cast')}: BACK` : `${k('cast')}: BACK`);
   }
 }
 
@@ -734,16 +746,19 @@ function sceneFor(run: ExpeditionRun, spot: RunSpot): Scene {
   const node = run.at >= 0 ? run.map[run.at] : null;
   if (spot.at === 'shop') return new ShopScene(run, spot.items);
   if (spot.at === 'reward' && node) return new RewardScene(run, node, spot);
+  const pack = spot.at === 'eventFight' ? eventFightPack(node ?? undefined) : null;
+  if (pack && node) { stopMusic(); return new ExpeditionBattleScene(run, { ...node, kind: 'elite', pack, event: undefined }); }
   if (spot.at === 'node' && node) {
     if (node.kind === 'rest') return new RestScene(run);
     if (node.kind === 'shop') return new ShopScene(run);
+    if (node.kind === 'event') return new EventScene(run, node);
     stopMusic();
     return new ExpeditionBattleScene(run, node);
   }
   return new ExpeditionMapScene(run);
 }
 
-const SPOT_TEXT: Record<RunSpot['at'], string> = { map: 'ON THE MAP', node: '', shop: 'IN THE SHOP', reward: 'CHOOSING A REWARD' };
+const SPOT_TEXT: Record<RunSpot['at'], string> = { map: 'ON THE MAP', node: '', shop: 'IN THE SHOP', reward: 'CHOOSING A REWARD', eventFight: 'ABOUT TO FIGHT AN ELITE' };
 
 /**
  * Title > EXPEDITION MODE with a run saved: CONTINUE it, or start a NEW RUN (which asks first, since the saved run
@@ -795,7 +810,7 @@ export class ExpeditionContinueScene implements Scene {
     drawFighterSprite(ui, getSprite(run.cls, run.skin, false), px + 52, py + 104 - (Math.floor(tick / 4) % 2) * 2, false, 'none', 2);
     drawTextCentered(ui, CLASS_INFO[run.cls].name, px + 52, py + 112, INK, 1, false);
     const node = run.at >= 0 ? run.map[run.at] : null;
-    const where = spot.at === 'node' && node ? (node.kind === 'rest' ? 'AT A REST STOP' : node.kind === 'shop' ? 'IN THE SHOP' : `ABOUT TO FIGHT ${node.kind === 'boss' ? 'THE BOSS' : node.kind === 'elite' ? 'AN ELITE' : 'A PACK'}`) : SPOT_TEXT[spot.at];
+    const where = spot.at === 'node' && node ? (node.kind === 'rest' ? 'AT A REST STOP' : node.kind === 'shop' ? 'IN THE SHOP' : node.kind === 'event' ? 'IN AN EVENT ROOM' : `ABOUT TO FIGHT ${node.kind === 'boss' ? 'THE BOSS' : node.kind === 'elite' ? 'AN ELITE' : 'A PACK'}`) : SPOT_TEXT[spot.at];
     const lines: Array<[string, string]> = [
       [`ACT ${run.act + 1} OF ${ACTS.length}`, BLUE_INK],
       [actOf(run).name, INK],
