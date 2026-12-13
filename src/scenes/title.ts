@@ -20,7 +20,7 @@ import { ProfileScene } from './profile';
 import { loadMatch } from '../game/match';
 import { DEV_TOOLS } from '../flags';
 import { platform } from '../platform';
-import { flushSave, getSave } from '../engine/save';
+import { flushSave } from '../engine/save';
 
 // QUIT only in an app that can close itself (a web page can't)
 const ITEMS = ['EXPEDITION MODE', 'ARCADE MODE', 'VERSUS MODE', 'ONLINE MODE', 'TRAINING MODE', 'TUTORIAL', 'SPELL DECK BUILDER', 'PROFILE', 'MODS', 'OPTIONS', ...(DEV_TOOLS ? ['DEV TOOLS'] : []), ...(platform.lifecycle.canQuit ? ['QUIT'] : [])];
@@ -214,10 +214,9 @@ export class TitleScene implements Scene {
       sfx('select');
       const item = ITEMS[this.sel];
       if (item === 'ARCADE MODE') pushScene(new CharSelectScene(undefined, 0, 'arcade'));
-      // a run left part way: CONTINUE or NEW RUN first
+      // the BASE CAMP: set out (or continue a saved run), and the camp shop
       if (item === 'EXPEDITION MODE') {
-        if (getSave('expedition') !== null) void import('./expedition').then(m => pushScene(new m.ExpeditionContinueScene()));
-        else pushScene(new CharSelectScene(undefined, 0, 'expedition'));
+        void import('./camp').then(m => pushScene(new m.CampScene()));
       }
       if (item === 'VERSUS MODE') pushScene(new CharSelectScene());
       if (item === 'ONLINE MODE') pushScene(new OnlineScene());

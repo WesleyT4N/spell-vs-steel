@@ -25,6 +25,9 @@ import { ArtLabScene } from '../scenes/artLab';
 import { ArcadeLadderScene, ArcadeClearScene } from '../scenes/arcade';
 import { ExpeditionMapScene, ExpeditionBattleScene, RewardScene, RestScene, ShopScene, DeckScene, RunOverScene, ExpeditionContinueScene } from '../scenes/expedition';
 import { newRun, addRelic, addSpell, makeFight, nextAct, saveRun, type ExpeditionRun } from '../game/expedition';
+import { CampScene, CampShopScene } from '../scenes/camp';
+import { RunSetupScene } from '../scenes/expedition';
+import { setSave } from '../engine/save';
 import { MOBS } from '../game/mobs';
 import { buildLadder, type ArcadeRun } from '../game/arcade';
 import { loadMatch, saveMatch, type MatchConfig } from '../game/match';
@@ -73,6 +76,13 @@ function expRun(floors = 0, act = 0): ExpeditionRun {
   }
   if (floors > 2) { addRelic(r, 'whetstone'); addRelic(r, 'sapflask'); addSpell(r, 'flamestrike'); r.gold = 137; r.hp = Math.round(r.maxHp * 0.62); }
   return r;
+}
+/** Camp progress a few runs in: Renown on hand, some purchases, Mage won up to Heat 2 (or `heat`). */
+function campProgress(heat = 2): void {
+  setSave('expeditionMeta', {
+    coins: 85, earned: 240, relics: ['badge', 'phoenix', 'boots'], starters: ['mage:cryomancer', 'warrior:bulwark'],
+    boosts: { hide: 2, purse: 1 }, heat: { mage: heat - 1, warrior: 0 },
+  });
 }
 /** An Expedition fight against `pack`, the Draw screen closed and a few seconds in. */
 function expFight(pack: string[], secs = 3, act = 0): void {
@@ -461,6 +471,15 @@ export const screens: Record<string, () => void> = {
   'exp-deck': () => setScene(new DeckScene(expRun(3), 'view')),
   'exp-deck-remove': () => setScene(new DeckScene(expRun(3), 'remove')),
   'exp-over': () => { const r = expRun(3); r.over = 'dead'; r.stats.kills = 7; r.stats.secs = 213; r.stats.dealt = 18240; setScene(new RunOverScene(r)); },
+  // the BASE CAMP between runs: fresh, and a few runs in; its shop's three tabs; the run setup (deck, Heat)
+  'exp-camp-new': () => setScene(new CampScene()),
+  'exp-camp': () => { campProgress(); setScene(new CampScene()); },
+  'exp-camp-shop': () => { campProgress(); const s = new CampShopScene(); s.sel = 3; setScene(s); },
+  'exp-camp-shop-decks': () => { campProgress(); const s = new CampShopScene(); s.tab = 1; s.sel = 4; setScene(s); },
+  'exp-camp-shop-boosts': () => { campProgress(); const s = new CampShopScene(); s.tab = 2; s.sel = 1; setScene(s); },
+  'exp-setup': () => { campProgress(); setScene(new RunSetupScene('mage', SKINS.mage[0].id, { starter: 'mage:cryomancer' })); },
+  'exp-setup-heat10': () => { campProgress(10); setScene(new RunSetupScene('mage', SKINS.mage[0].id)); },
+  'exp-won-heat': () => { campProgress(); const r = expRun(3, 2); r.over = 'won'; r.heat = 2; r.earned = 60; r.heatUp = true; r.stats.floors = 24; r.stats.kills = 19; r.stats.secs = 812; setScene(new RunOverScene(r)); },
   'exp-won': () => { const r = expRun(3, 2); r.over = 'won'; r.stats.floors = 24; r.stats.kills = 19; r.stats.secs = 812; setScene(new RunOverScene(r)); },
   'training': () => { setScene(new TrainingScene(match({ p1: 'rogue', cpu: 'warrior' }))); run(1); },
   // the training settings menu, paused mid-fight

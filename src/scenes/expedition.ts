@@ -14,7 +14,7 @@ import { CARDS } from '../game/cards';
 import { CLASS_INFO } from '../game/classes';
 import {
   choices, makeFight, spellChoices, goldFor, rollRelic, addRelic, addSpell, removeSpell, heal, stock, relicOf, has, newRun,
-  REST_HEAL, BOSS_FLOOR, RUN_FLOORS, actOf, nextAct, saveRun, clearRun, loadRun, ACTS,
+  BOSS_FLOOR, RUN_FLOORS, actOf, nextAct, saveRun, clearRun, loadRun, ACTS, restShare, skipGold, type RunSetup,
   type ExpeditionRun, type MapNode, type NodeKind, type ShopItem, type RunSpot,
 } from '../game/expedition';
 import { UW, P, screenRect, mix, type Ctx } from '../engine/gfx';
@@ -26,6 +26,7 @@ import { win, plaque, banner, disc, PAPER, INK, INK2, TRIM, RED_INK, BLUE_INK, G
 import { drawCardFace, drawCardDetail, CARD_W, CARD_H } from './cardView';
 import type { RoundRecord } from '../game/stats';
 import type { ReplayMode } from '../game/replay';
+import { bossPay, earn, winHeat, loadMeta, heatOpen, campStarters, CURRENCY, MAX_HEAT, HEAT_RULES } from '../game/expeditionMeta';
 
 const KIND_NAME: Record<NodeKind, string> = { fight: 'FIGHT', elite: 'ELITE', rest: 'REST STOP', shop: 'SHOP', boss: 'BOSS' };
 const KIND_TEXT: Record<NodeKind, string[]> = {
@@ -55,7 +56,7 @@ function runLine(run: ExpeditionRun): string {
 /** Pointer picking in a list of zones `id:i`. With a mouse, hovering moves the pick and a click acts on what it's on.
  *  With a finger, the first tap only picks and a tap on the picked one acts, so a stray tap never commits.
  *  Returns the index to act on, or -1. */
-function pointerPick(id: string, sel: number, pick: (i: number) => void): number {
+export function pointerPick(id: string, sel: number, pick: (i: number) => void): number {
   const h = hot(id);
   if (h < 0) return -1;
   const finger = touchActive();
@@ -68,7 +69,7 @@ function pointerPick(id: string, sel: number, pick: (i: number) => void): number
 }
 
 /** Seconds a run screen waits before it takes input. */
-const SETTLE = 0.3;
+export const SETTLE = 0.3;
 
 /** How a map node reads: one you can pick now, the one picked, one already walked, or one further up. */
 type NodeLook = 'open' | 'picked' | 'done' | 'later';
@@ -125,6 +126,7 @@ export class ExpeditionMapScene implements Scene {
     run.at = n.id;
     run.path.push(n.id);
     run.stats.floors = run.act * (BOSS_FLOOR + 1) + n.floor + 1;
+    if (has(run, 'boots')) heal(run, 0.03);
     // the shop saves itself once it has its stock
     if (n.kind !== 'shop') saveRun(run, { at: 'node' });
     if (n.kind === 'rest') { replaceScene(new RestScene(run)); return; }
@@ -335,8 +337,27 @@ export class ExpeditionBattleScene extends BattleScene {
     run.stats.taken += Math.max(0, run.hp - me.hp);
     run.stats.kills += b.mobs.filter(m => m.dead).length;
     run.hp = Math.max(0, Math.min(run.maxHp, Math.ceil(me.hp)));
-    if (b.winner !== 0) { run.over = 'dead'; replaceScene(new RunOverScene(run)); return; }
+    if (b.winner !== 0) {
+      // the Phoenix Feather burns up instead: back to the map, no reward
+      if (has(run, 'phoenix')) {
+        run.relics = run.relics.filter(id => id !== 'phoenix');
+        run.hp = Math.max(1, Math.round(run.maxHp * 0.2));
+        // back where you stood before this fight, to choose again
+        run.path.pop();
+        run.at = run.path.length ? run.path[run.path.length - 1] : -1;
+        replaceScene(new ExpeditionMapScene(run));
+        return;
+      }
+      run.over = 'dead'; replaceScene(new RunOverScene(run)); return;
+    }
     run.stats.fights++;
+    // act bosses pay the camp currency now, so a run lost later keeps it; the last one opens the next Heat
+    if (this.node.kind === 'boss') {
+      const pay = bossPay(run.act, run.heat);
+      run.earned += pay;
+      earn(pay);
+      if (run.act === ACTS.length - 1) run.heatUp = winHeat(run.cls, run.heat);
+    }
     if (this.node.kind === 'elite') run.stats.elites++;
     if (has(run, 'sapflask')) heal(run, 0.05);
     replaceScene(new RewardScene(run, this.node));
@@ -372,7 +393,7 @@ export class RewardScene implements Scene {
 
   private take(i: number): void {
     const run = this.run;
-    if (i < this.offer.length) { addSpell(run, this.offer[i]); sfx('confirm'); } else { run.gold += 10; sfx('select'); }
+    if (i < this.offer.length) { addSpell(run, this.offer[i]); sfx('confirm'); } else { run.gold += skipGold(run); sfx('select'); }
     if (this.node.kind === 'boss') {
       // the act is cleared: on to the next one (fully healed), or the run is won
       if (nextAct(run)) { replaceScene(new ExpeditionMapScene(run, true)); return; }
@@ -421,7 +442,7 @@ export class RewardScene implements Scene {
     const sw = 160, sx = UW / 2 - sw / 2;
     zone(`pick:${n}`, sx, y, sw, 18);
     const ink = plaque(ui, sx, y, sw, 18, skipSel);
-    drawTextCentered(ui, 'SKIP: +10 GOLD', UW / 2, y + 6, ink, 1, false);
+    drawTextCentered(ui, `SKIP: +${skipGold(this.run)} GOLD`, UW / 2, y + 6, ink, 1, false);
     y += 26;
     if (card) { win(ui, 70, y, UW - 140, 300 - y); drawCardDetail(ui, card, 80, y + 8, UW - 160, 1); }
     hint(ui, `CLICK OR ${k('left')}/${k('right')}: PICK   ${k('attack')}: TAKE`);
@@ -438,7 +459,7 @@ export class RestScene implements Scene {
   resume(): void { if (this.removed) replaceScene(new ExpeditionMapScene(this.run)); }
   pad(): PadMode { return 'none'; }
   private removed = false;
-  private get share(): number { return has(this.run, 'moonwell') ? 0.5 : REST_HEAL; }
+  private get share(): number { return restShare(this.run); }
   private get items(): string[] {
     const amt = Math.min(this.run.maxHp - this.run.hp, Math.round(this.run.maxHp * this.share));
     return [`HEAL ${Math.round(this.share * 100)}% (+${amt} HP)`, 'REMOVE A SPELL'];
@@ -643,13 +664,14 @@ export class RunOverScene implements Scene {
   t = 0;
   sel = 0;
   constructor(private run: ExpeditionRun) { clearRun(); }
+  private readonly coins = loadMeta().coins;
   enter(): void { stopMusic(); playMusic(this.run.over === 'won' ? 'victory' : 'menu'); }
   pad(): PadMode { return 'none'; }
   private readonly items = ['NEW RUN', 'TITLE'];
 
   private choose(i: number): void {
     sfx('select');
-    if (i === 0) replaceScene(new ExpeditionMapScene(newRun(this.run.cls, this.run.skin)));
+    if (i === 0) replaceScene(setupOrRun(this.run.cls, this.run.skin, { heat: this.run.heat, starter: this.run.starter }));
     else goHome();
   }
 
@@ -673,6 +695,9 @@ export class RunOverScene implements Scene {
       `FIGHTING TIME  ${mins}:${String(secs).padStart(2, '0')}`,
       `SPELL DECK  ${Object.values(this.run.deck).reduce((a, b) => a + b, 0)} SPELLS`,
       `RELICS  ${this.run.relics.length ? this.run.relics.map(id => relicOf(id).name).join(', ') : 'NONE'}`,
+      `${CURRENCY} EARNED  ${this.run.earned}   (${this.coins} AT CAMP)`,
+      ...(this.run.heat ? [`HEAT ${this.run.heat}`] : []),
+      ...(this.run.heatUp && this.run.heat < MAX_HEAT ? [`NEW: HEAT ${this.run.heat + 1} UNLOCKED FOR ${CLASS_INFO[this.run.cls].name}!`] : []),
     ];
   }
 
@@ -692,7 +717,14 @@ export class RunOverScene implements Scene {
 
 /** Title > EXPEDITION MODE, after the fighter is picked: a fresh run. */
 export function startExpedition(cls: ExpeditionRun['cls'], skin: string): void {
-  pushScene(new ExpeditionMapScene(newRun(cls, skin)));
+  pushScene(setupOrRun(cls, skin));
+}
+
+/** The run setup (starting deck, Heat) when the camp has opened a choice for this class, else straight to the map. */
+function setupOrRun(cls: ExpeditionRun['cls'], skin: string, last: RunSetup = {}): Scene {
+  const m = loadMeta();
+  if (heatOpen(m, cls) > 0 || m.starters.some(id => id.startsWith(`${cls}:`))) return new RunSetupScene(cls, skin, last);
+  return new ExpeditionMapScene(newRun(cls, skin));
 }
 
 // ---------- picking a saved run back up ----------
@@ -781,5 +813,96 @@ export class ExpeditionContinueScene implements Scene {
     }
     drawMenu(ui, this.items, this.sel, UW / 2, py + ph + (this.confirming ? 42 : 24), tick, { width: 180, gap: 22 });
     hint(ui, `CLICK OR ${k('up')}/${k('down')} + ${k('attack')}: CHOOSE   ${k('cast')}: BACK`);
+  }
+}
+
+// ---------- run setup ----------
+
+/** Before a run: the starting spell deck (the basic one, or one bought at the camp) and the Heat step. */
+export class RunSetupScene implements Scene {
+  t = 0;
+  sel = 0;
+  starters: Array<{ id: string; name: string }>;
+  deck = 0;
+  heat: number;
+  readonly open: number;
+  constructor(public cls: ExpeditionRun['cls'], public skin: string, last: RunSetup = {}) {
+    const m = loadMeta();
+    this.open = heatOpen(m, cls);
+    this.starters = [{ id: '', name: 'BASIC' }, ...campStarters().filter(s => s.cls === cls && m.starters.includes(s.id))];
+    this.deck = Math.max(0, this.starters.findIndex(s => s.id === (last.starter ?? '')));
+    this.heat = Math.min(this.open, last.heat ?? this.open);
+  }
+  enter(): void { playMusic('menu'); }
+  private readonly rows = ['deck', 'heat', 'go'] as const;
+
+  private step(row: number, d: number): void {
+    if (this.rows[row] === 'deck' && this.starters.length > 1) { this.deck = (this.deck + d + this.starters.length) % this.starters.length; sfx('move'); }
+    if (this.rows[row] === 'heat' && this.open > 0) { this.heat = Math.max(0, Math.min(this.open, this.heat + d)); sfx('move'); }
+  }
+
+  private go(): void {
+    sfx('select');
+    replaceScene(new ExpeditionMapScene(newRun(this.cls, this.skin, undefined, { starter: this.starters[this.deck].id, heat: this.heat })));
+  }
+
+  update(dt: number): void {
+    this.t += dt;
+    if (this.t < SETTLE) return;
+    const n = this.rows.length;
+    if (mouse.click) {
+      for (let r = 0; r < 2; r++) {
+        if (isHot(`setup:${r}:-1`)) { this.sel = r; this.step(r, -1); return; }
+        if (isHot(`setup:${r}:1`)) { this.sel = r; this.step(r, 1); return; }
+      }
+      if (isHot('setup:go')) { this.go(); return; }
+    }
+    const h = hot('setuprow');
+    if (h >= 0 && mouse.moved && !touchActive()) this.sel = h;
+    if (navPressed('up', dt)) { this.sel = (this.sel + n - 1) % n; sfx('move'); }
+    if (navPressed('down', dt)) { this.sel = (this.sel + 1) % n; sfx('move'); }
+    if (navPressed('left', dt)) this.step(this.sel, -1);
+    if (navPressed('right', dt)) this.step(this.sel, 1);
+    if (wasPressed('back') || mouse.rclick) { sfx('back'); popScene(); return; }
+    if (wasPressed('confirm') || wasPressed('attack')) { if (this.rows[this.sel] === 'go') this.go(); else this.step(this.sel, 1); }
+  }
+
+  private picker(ui: Ctx, r: number, label: string, value: string, x: number, y: number, w: number, can: boolean): void {
+    const on = this.sel === r;
+    zone(`setuprow:${r}`, x, y, w, 22);
+    const ink = plaque(ui, x, y, w, 22, on);
+    drawText(ui, label, x + 8, y + 8, on ? ink : INK, 1);
+    const bw = 18, vx = x + 110, vw = w - 110 - 8;
+    if (can) {
+      zone(`setup:${r}:-1`, vx, y + 2, bw, 18); zone(`setup:${r}:1`, vx + vw - bw, y + 2, bw, 18);
+      drawText(ui, '<', vx + 6, y + 8, on ? GOLD : TRIM, 1);
+      drawText(ui, '>', vx + vw - 12, y + 8, on ? GOLD : TRIM, 1);
+    }
+    drawTextCentered(ui, value, vx + vw / 2, y + 8, on ? ink : INK, 1, false);
+  }
+
+  draw(c: Ctx, tick: number, ui: Ctx): void {
+    useStage(ACTS[0].stage);
+    drawStage(c, getArena(), tick);
+    c.fillStyle = 'rgba(40,20,0,0.45)';
+    c.fillRect(...screenRect());
+    banner(ui, 'EXPEDITION MODE', UW / 2, 3);
+    const pw = 340, px = Math.round(UW / 2 - pw / 2), py = 32, ph = 228;
+    win(ui, px, py, pw, ph, { accent: GOLD });
+    drawFighterSprite(ui, getSprite(this.cls, this.skin, false), px + 36, py + 60 - (Math.floor(tick / 4) % 2) * 2, false, 'none', 2);
+    drawText(ui, CLASS_INFO[this.cls].name, px + 70, py + 16, BLUE_INK, 2);
+    drawText(ui, 'SET OUT ON A NEW EXPEDITION', px + 70, py + 36, INK2, 1);
+    const st = this.starters[this.deck];
+    this.picker(ui, 0, 'STARTING DECK', st.name, px + 10, py + 72, pw - 20, this.starters.length > 1);
+    this.picker(ui, 1, 'HEAT', this.heat ? `${this.heat}   (BOSSES PAY +${this.heat * 10}%)` : 'OFF', px + 10, py + 98, pw - 20, this.open > 0);
+    // what the Heat adds, every rule up to it
+    let y = py + 126;
+    if (!this.heat) drawText(ui, this.open ? 'NO HEAT: THE NORMAL EXPEDITION.' : 'WIN AN EXPEDITION TO UNLOCK HEAT.', px + 14, y, INK2, 1);
+    for (let h = 1; h <= this.heat; h++) { drawText(ui, `${h}. ${HEAT_RULES[h]}`, px + 14, y, h === this.heat ? RED_INK : INK, 1); y += 9; }
+    const gy = py + ph + 6, gw = 160, gx = Math.round(UW / 2 - gw / 2), on = this.sel === 2;
+    zone('setuprow:2', gx, gy, gw, 22); zone('setup:go', gx, gy, gw, 22);
+    const ink = plaque(ui, gx, gy, gw, 22, on);
+    drawTextCentered(ui, 'START THE RUN', UW / 2, gy + 8, ink, 1, false);
+    hint(ui, `CLICK OR ${k('up')}/${k('down')}: PICK   ${k('left')}/${k('right')}: CHANGE   ${k('attack')}: START   ${k('cast')}: BACK`);
   }
 }
