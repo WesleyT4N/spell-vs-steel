@@ -42,6 +42,8 @@ jobs:
         run: npx tsx tests/matches.ts
       - name: Expedition pack K.O. slow-mo
         run: npx tsx tests/packKo.ts
+      - name: Expedition event rooms
+        run: npx tsx tests/expeditionEvents.ts
       - name: Scene stack (BACK)
         run: npx tsx tests/scene-stack.ts
       - name: Gamepad input
